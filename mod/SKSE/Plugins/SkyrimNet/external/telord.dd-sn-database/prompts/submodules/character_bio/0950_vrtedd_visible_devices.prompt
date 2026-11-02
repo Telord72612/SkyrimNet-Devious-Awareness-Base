@@ -1,5 +1,5 @@
 {% if render_mode == "dialogue_target" %}
-{% if responseTarget and responseTarget.UUID != 0 %}
+{% if responseTarget and responseTarget.UUID != 0 and not is_player(responseTarget.UUID) %}{# ★ 2026-09-27 (review 71 M16): the PLAYER as target is 0489's job - this block fell to the cold decorator for them and said it twice #}
 {#
   ⛔ THE GUARD ABOVE MUST STAY IN THE FIRST 5 LINES. SkyrimNet validates every
   character_bio submodule by requiring that the first five lines contain both

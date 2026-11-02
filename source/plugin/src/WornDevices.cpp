@@ -2,8 +2,16 @@
 #include "DeviceEquip.h"
 #include "PromptState.h"
 #include "TaskRelay.h"   // 1.3.6
+#include "VmCall.h"      // 1.1.8: presence-proven static calls (report 54)
+#include "WornWalk.h"    // 1.2.9c: the worn walk (both ForEachWorn copies)
 
+#include <algorithm>     // 1.2.7: upper_bound / unique (WearBoundaries)
+#include <chrono>        // 1.2.7: the poll ticks' [PERF] timing
 #include <filesystem>
+#include <format>        // 1.2.6: the heal receipt
+#include <limits>        // 1.2.7: PromptDue's "never"
+#include <map>           // 1.2.9: the skin marks, per site
+#include <unordered_set> // 1.2.9: the skin marks waiting for an actor's 3D
 #include <system_error>
 
 namespace logger = SKSE::log;
@@ -18,15 +26,17 @@ namespace {
 // Local copy of DeviceEquip's walk, deliberately: that file is 3,000 lines of
 // working gesture code and this feature has no reason to touch it. One slot can
 // report the same ARMO several times; that costs a redundant compare.
+// ★ build 1.2.9c: the walk itself is WornWalk::Collect (WornWalk.h) - one inventory pass + her rendered biped, each ARMO ONCE,
+// head-to-feet, no slot-less inventory half, never her skin. It used to be 32 GetWornArmor(slot) calls (a whole inventory build
+// each), which shadowed a device sharing a slot and missed one DD left unflagged - Heidi's collar, arm cuffs and belt, 11-01.
 template <class F>
 void ForEachWorn(RE::Actor* a, F&& fn)
 {
     if (!a) return;
-    for (int b = 0; b < 32; ++b) {
-        auto* w = a->GetWornArmor(
-            static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << b));
-        if (w && !fn(w)) return;
-    }
+    std::vector<RE::TESObjectARMO*> worn;
+    WornWalk::Collect(a, worn);
+    for (auto* w : worn)
+        if (!fn(w)) return;
 }
 
 bool HasKw(RE::TESForm* f, const char* editorId)
@@ -290,12 +300,194 @@ const KeywordlessDevice* KeywordlessOf(RE::TESObjectARMO* w)
     return it == g_keywordless.end() ? nullptr : it->second;
 }
 
+// ═══ ★★ VRCD's OWN DEVICES (2026-09-26, VRCD handover 70 D1) ═══════════════════════════════════════════
+// The user: "our own devices, the shackles and collar, are to be transfered to DDAB to be added to it's
+// library. You can do it, DDAB is your own database after all" - and the rules they already gave (VRCD
+// handover 66): "our VR Chain collar and shackle become device exactly like all the other in DDAB, with
+// their escape mechanism, needing the proper key or lockpick to remove them" · "One key for all of them,
+// no need to make this complicated" · "Also chaffing and stuff".
+// VR Chains & Devices' shackles carry NO keyword (VRChain.esp, 9 ARMO 0x810-0x818), so like Job B they are
+// addressed BY RECORD (plugin + local FormID) - but they are NOT Job B rows. A Job B row means "awareness
+// only, Pama controls it": no equip events, not in the struggle lists, no climax credit, removal always
+// allowed (seven call sites read it that way). Ours are real devices: LOCKED, opened by ONE key - the Chain
+// Key, VRChain.esp 0x85C - picked or forced by an NPC like any other lock, chafing like any strap. Hence a
+// table of their own, and every place that asks "is this a device / what class / is it locked / which key"
+// asks it too.
+// ⚠ The plugin ORIGIN of each resolved form is verified (an ESL lookup in VR can hand back a form from the
+//   wrong file - KNOWLEDGEBASE "ESL lookups in VR"). Written ONCE at Install (kDataLoaded, before any sink),
+//   read-only afterwards - no lock, exactly like g_keywordless.
+// ⚠ No key in this install (neither the Chain Key nor DD's skeleton keys): the shackles still read as locked
+//   devices to the LLM and an NPC can pick or force them, but the player's hand removal is ALLOWED - a lock
+//   nobody can ever open is a softlock, not a feature.
+// ★ 2026-09-26 (VRCD h70 §1b, the user): "skelton key work too" - DD's two skeleton keys (zad_RestraintsKey
+//   "Simple Skeleton Key" / zad_ChastityKey "Ornate Skeleton Key") open them as well, the user's 09-19 rule for
+//   every lock ("A skeleton key open all device that can be open by key"); an Open Lock spell too; the key is KEPT.
+// ★ 2026-09-26: VRCD's three ROPE bindings are rows too ("yes, but keep them in VRCD" - the records stay in DD SN
+//   AddOn.esp) - no lock, "Untie by hand": the player unties one with free hands; an NPC tied in one cuts it or
+//   forces it (the AddOn's rope rule).
+enum class OwnHands : std::uint8_t { None, Back, Front };
+struct OwnDevice {
+    const char*   plugin;
+    std::uint32_t local;
+    const char*   cls;
+    OwnHands      hands;     // what the ITEM does to the hands (a chain on it is VRChain's to report)
+    bool          rope;      // a knot: cut or forced, never keyed
+    bool          locked;    // needs a key: the Chain Key or a DD skeleton key
+    const char*   what;      // the wearer's line (material-free: MaterialLine adds the metal from the name)
+    const char*   seen;      // the onlooker's line
+    const char*   noun;      // the grouped-effect handle
+    const char*   extra;     // appended after the removal clauses
+    // ★ build 1.2.5 (2026-09-30, VRCD handover 80 - the user: "Turn our chain and device in slot-less inventory half like DD
+    // does it"): the CARRIED half of this device - a slot-less ARMO in the same plugin, what a pack holds. The row above is the
+    // WORN half (what she wears; every rule in this file reads it). An NPC's AI never puts on armour that fills no slot, so a
+    // device handed to an NPC stays in her pack - the worn half used to go straight on her (h79 §10). VRCD's AddOn swaps the
+    // two (Pairs.cpp); the Base only knows the pair (VRTEDD_OwnPair) and judges a carried half as its worn half at the gate.
+    std::uint32_t carried;
+};
+constexpr const char*   kVrChainEsp    = "VRChain.esp";
+constexpr const char*   kDdsnAddonEsp  = "DD SN AddOn.esp";   // VRCD's rope bindings live here
+constexpr std::uint32_t kChainKeyLocal = 0x85C;             // VRChainKey "Chain Key"
+constexpr const char* kOwnWristWhat = "clamped around both wrists";          // (RemovalClauses adds "and it is locked on")
+constexpr const char* kOwnAnkleWhat = "clamped around both ankles";
+constexpr const char* kOwnNeckWhat  = "clamped around the throat";
+constexpr const char* kOwnWristSeen = "a shackle clamped around each wrist";
+constexpr const char* kOwnAnkleSeen = "a shackle clamped around each ankle";
+constexpr const char* kOwnNeckSeen  = "a shackle collar clamped around the neck";
+constexpr const char* kOwnRingEach  = ", with a ring on each where a chain can be fastened";
+constexpr const char* kOwnRingOne   = ", with a ring on it where a chain can be fastened";
+constexpr const char* kOwnRopeFrontWhat = "tied tight around both wrists, crossed in front of the body";
+constexpr const char* kOwnRopeBackWhat  = "tied tight around both wrists, crossed behind the back";
+constexpr const char* kOwnRopeParWhat   = "tied tight around both wrists, held side by side behind the back";
+constexpr const char* kOwnRopeFrontSeen = "the wrists tied together in front with a coarse rope";
+constexpr const char* kOwnRopeBackSeen  = "the wrists tied together behind the back with a coarse rope";
+constexpr const char* kOwnRopeParSeen   = "the wrists tied side by side behind the back with a coarse rope";
+const OwnDevice kOwnDevices[] = {
+    // iron / copper / gold - one wrist item covers both wrists, one ankle item both ankles (VRChain.esp)
+    { kVrChainEsp, 0x810, "ArmCuffs", OwnHands::None, false, true, kOwnWristWhat, kOwnWristSeen, "the wrist shackles", kOwnRingEach, 0x861 },
+    { kVrChainEsp, 0x811, "LegCuffs", OwnHands::None, false, true, kOwnAnkleWhat, kOwnAnkleSeen, "the ankle shackles", kOwnRingEach, 0x862 },
+    { kVrChainEsp, 0x812, "Collar",   OwnHands::None, false, true, kOwnNeckWhat,  kOwnNeckSeen,  "the collar",         kOwnRingOne , 0x863 },
+    { kVrChainEsp, 0x813, "ArmCuffs", OwnHands::None, false, true, kOwnWristWhat, kOwnWristSeen, "the wrist shackles", kOwnRingEach, 0x864 },
+    { kVrChainEsp, 0x814, "LegCuffs", OwnHands::None, false, true, kOwnAnkleWhat, kOwnAnkleSeen, "the ankle shackles", kOwnRingEach, 0x865 },
+    { kVrChainEsp, 0x815, "Collar",   OwnHands::None, false, true, kOwnNeckWhat,  kOwnNeckSeen,  "the collar",         kOwnRingOne , 0x866 },
+    { kVrChainEsp, 0x816, "ArmCuffs", OwnHands::None, false, true, kOwnWristWhat, kOwnWristSeen, "the wrist shackles", kOwnRingEach, 0x867 },
+    { kVrChainEsp, 0x817, "LegCuffs", OwnHands::None, false, true, kOwnAnkleWhat, kOwnAnkleSeen, "the ankle shackles", kOwnRingEach, 0x868 },
+    { kVrChainEsp, 0x818, "Collar",   OwnHands::None, false, true, kOwnNeckWhat,  kOwnNeckSeen,  "the collar",         kOwnRingOne , 0x869 },
+    // VRCD's rope bindings (DD SN AddOn.esp) - no lock: untied by hand, cut or forced. ⛔ Front / back / parallel is what
+    // the ITEM does to the hands (RestraintOf), so the LLM hears "tied behind the back" from the rope itself.
+    { kDdsnAddonEsp, 0xF12, "ArmCuffs", OwnHands::Front, true, false, kOwnRopeFrontWhat, kOwnRopeFrontSeen, "the wrist rope", nullptr, 0xF16 },
+    { kDdsnAddonEsp, 0xF13, "ArmCuffs", OwnHands::Back,  true, false, kOwnRopeBackWhat,  kOwnRopeBackSeen,  "the wrist rope", nullptr, 0xF17 },
+    { kDdsnAddonEsp, 0xF14, "ArmCuffs", OwnHands::Back,  true, false, kOwnRopeParWhat,   kOwnRopeParSeen,   "the wrist rope", nullptr, 0xF18 },
+};
+std::unordered_map<std::uint32_t, const OwnDevice*> g_own;   // resolved FormID -> row
+// ★ build 1.2.5: the pairs, both ways (resolved FormIDs). Written once at the data load, read-only afterwards.
+std::unordered_map<std::uint32_t, std::uint32_t> g_ownCarriedToWorn;
+std::unordered_map<std::uint32_t, std::uint32_t> g_ownWornToCarried;
+RE::TESBoundObject*                                  g_chainKey = nullptr;
+std::vector<RE::TESBoundObject*>                     g_skeletonKeys;   // DD's two skeleton keys (h70 §1b)
+
+// A form from EXACTLY this plugin, or nothing.
+RE::TESForm* LookupFromPlugin(std::uint32_t local, const char* plugin)
+{
+    auto* dh = RE::TESDataHandler::GetSingleton();
+    auto* f  = dh ? dh->LookupForm(local, plugin) : nullptr;
+    auto* file = f ? f->GetFile(0) : nullptr;
+    if (!file) return nullptr;
+    const std::string fn(file->GetFilename());
+    return _stricmp(fn.c_str(), plugin) == 0 ? f : nullptr;
+}
+
+void ResolveOwnDevices()
+{
+    int found = 0, carried = 0;
+    g_ownCarriedToWorn.clear();
+    g_ownWornToCarried.clear();
+    for (const auto& d : kOwnDevices) {
+        auto* f = LookupFromPlugin(d.local, d.plugin);
+        if (!f || !f->As<RE::TESObjectARMO>()) continue;
+        g_own[f->GetFormID()] = &d;
+        ++found;
+        // build 1.2.5: its carried half - the same plugin, an ARMO; absent in a plugin older than VRCD 1.7.1 (then the device
+        // has no pair and everything behaves as before)
+        if (d.carried) {
+            if (auto* c = LookupFromPlugin(d.carried, d.plugin); c && c->As<RE::TESObjectARMO>()) {
+                g_ownCarriedToWorn[c->GetFormID()] = f->GetFormID();
+                g_ownWornToCarried[f->GetFormID()] = c->GetFormID();
+                ++carried;
+            }
+        }
+    }
+    logger::info("[WORN] VR Chains & Devices' carried halves (slot-less, what a pack holds): {} of {} paired with their worn half{}",
+                 carried, sizeof kOwnDevices / sizeof kOwnDevices[0],
+                 carried ? "" : " - VRChain.esp / DD SN AddOn.esp predate VRCD 1.7.1: every device stays a single record");
+    if (auto* k = LookupFromPlugin(kChainKeyLocal, kVrChainEsp)) g_chainKey = k->As<RE::TESBoundObject>();
+    // ★ h70 §1b: DD's skeleton keys open our shackles too (zad_RestraintsKey / zad_ChastityKey, origin-checked).
+    g_skeletonKeys.clear();
+    std::string skNames;
+    for (const std::uint32_t id : { 0x01775Fu, 0x008A4Fu })
+        if (auto* f = LookupFromPlugin(id, "Devious Devices - Integration.esm"))
+            if (auto* b = f->As<RE::TESBoundObject>()) {
+                g_skeletonKeys.push_back(b);
+                skNames += skNames.empty() ? "'" : ", '";
+                skNames += b->GetName() ? b->GetName() : "?";
+                skNames += "'";
+            }
+    auto* dh = RE::TESDataHandler::GetSingleton();
+    const bool esp = dh && dh->LookupModByName(kVrChainEsp);
+    logger::info("[WORN] VR Chains & Devices' own devices covered by record: {} of {} | Chain Key {:08X} '{}' | skeleton keys "
+                 "that also open them: {}", found,
+                 sizeof kOwnDevices / sizeof kOwnDevices[0], g_chainKey ? g_chainKey->GetFormID() : 0u,
+                 (g_chainKey && g_chainKey->GetName()) ? g_chainKey->GetName()
+                 : esp ? "NOT FOUND - this VRChain.esp predates the Chain Key"
+                       : "VRChain.esp is not loaded - no VR Chains & Devices shackles in this game",
+                 skNames.empty() ? "none (Devious Devices is not loaded)" : skNames);
+}
+
+const OwnDevice* OwnDeviceOf(RE::TESObjectARMO* w)
+{
+    if (!w || g_own.empty()) return nullptr;
+    auto it = g_own.find(w->GetFormID());
+    return it == g_own.end() ? nullptr : it->second;
+}
+
+// ★ h70 §1b: a key that opens VRCD's locked devices, if this actor carries one - the Chain Key first, then DD's skeleton
+// keys. Null = none (or no key exists in this install).
+RE::TESBoundObject* OwnKeyHeldBy(RE::Actor* a)
+{
+    if (!a) return nullptr;
+    auto has = [a](RE::TESBoundObject* k) {
+        if (!k) return false;
+        const auto counts = a->GetInventoryCounts([k](RE::TESBoundObject& o) { return &o == k; });
+        const auto c = counts.find(k);
+        return c != counts.end() && c->second > 0;
+    };
+    if (has(g_chainKey)) return g_chainKey;
+    for (auto* k : g_skeletonKeys) if (has(k)) return k;
+    return nullptr;
+}
+bool AnyOwnKeyExists() { return g_chainKey != nullptr || !g_skeletonKeys.empty(); }
+
+// ★ 2026-09-27 (pre-ship review 71 H4): a DD skeleton key - either master key - this actor carries. The Chain Key is NOT
+//    one of them: it is VRCD's own and opens VRCD's shackles only; a ZaZ lock is "a lock like any other" that a
+//    RESTRAINTS key turns (the user, 2026-09-20).
+RE::TESBoundObject* SkeletonKeyHeldBy(RE::Actor* a)
+{
+    if (!a) return nullptr;
+    for (auto* k : g_skeletonKeys) {
+        if (!k) continue;
+        const auto counts = a->GetInventoryCounts([k](RE::TESBoundObject& o) { return &o == k; });
+        const auto c = counts.find(k);
+        if (c != counts.end() && c->second > 0) return k;
+    }
+    return nullptr;
+}
+
 void ClassOf(RE::TESObjectARMO* w, char* out, std::size_t cap)
 {
     if (!out || !cap) return;
     out[0] = '\0';
     // Job B: a keyword-less device has nothing below to read - its class comes from its record.
     if (const auto* kl = KeywordlessOf(w)) { std::snprintf(out, cap, "%s", kl->cls); return; }
+    if (const auto* od = OwnDeviceOf(w))   { std::snprintf(out, cap, "%s", od->cls); return; }   // ★ VRCD (h70 D1)
     int         bestRank = 99;
     std::size_t bestLen  = 0;
     auto* kwf = w ? w->As<RE::BGSKeywordForm>() : nullptr;
@@ -432,6 +624,7 @@ bool IsCoveredDevice(RE::TESObjectARMO* w)
 {
     if (!w) return false;
     if (KeywordlessOf(w)) return true;                  // Job B (2026-09-13), by record
+    if (OwnDeviceOf(w))   return true;                  // ★ VRCD's own devices (2026-09-26), by record
     if (HasKw(w, "zad_Lockable") || HasKw(w, "zad_DeviousPlug")) return true;
     if (HasKw(w, "zbfWornDevice") || HasKw(w, "DOMWornDevice"))  return true;
     auto* kwf = w->As<RE::BGSKeywordForm>();
@@ -816,6 +1009,40 @@ struct Scales
     float afterDeficit = 6.0f;    // phase 5 segment B
     float afterDecay = 1.0f;      // the wear value winds down over this
     float afterStrapMin = 24.0f;  // a cuff/collar marks only past this much wear
+    // ★ build 1.2.6 (2026-10-23): the share of what is LEFT of an after-state that one healing spell or
+    // healing potion takes away (0 = healing changes nothing, 1 = one heal ends it). Not a duration - a
+    // fraction of the remaining life, so it means the same at every phase. See ApplyHeal.
+    float afterHeal = 0.5f;
+    // ── [performance] (build 1.2.7, 2026-10-29) ─────────────────────────
+    // ★ The user's rule for the prompt state file: "no more than 2 NPC's scanned per frame". One rebuild
+    // pass composes at most this many NPCs per SKSE task, and the next batch goes out a frame later
+    // (PromptState.cpp, the runner). 1 = the lightest frame, 64 = effectively the old all-at-once pass.
+    int perFrame = 2;
+    // A TEST switch, off by default: every pass also rebuilds every loaded NPC the change-driven path
+    // skipped and logs "SELFCHECK ... STALE" when the skip was wrong. Costs what the old 3 s poll cost.
+    int selfCheck = 0;
+    // ── [marks] (build 1.2.9, 2026-10-31) - the skin marks a device leaves (MarkOf / MarksPoll below) ──
+    // The user (10-29): "Skin mark under the cuff/choker, with the opacity depending on the lenght the device was worn.
+    // Healing ... including the skin mark too"; life "12h per phase is right"; look C (10-24, "C is final").
+    int   markOn       = 1;          // 0 = no skin marks at all
+    // ★ 1.2.9f: = the LAST of `markSteps` (full), set after the file is read - [marks] alpha is RETIRED (read, ignored)
+    float markAlpha    = 1.00f;      // a mark at full strength (key 8)
+    int   markTint     = 0x5A6EC8;   // look C's tint (key 7, 0xRRGGBB - the INI holds it in decimal, 5926600)
+    float markHours    = 12.0f;      // the life: this many game hours per pain phase past the first
+    float markMin      = 0.4f;       // ⛔ RETIRED 1.2.9d (read, ignored - `floor` replaced it); was the strength of the shortest wear
+    float markFull     = 3.0f;       // full strength at this many times the shortest marking wear
+    int   markGuard    = 1;          // ⛔ moot since 1.2.9d (no slavetats path any more) - read, changes nothing
+    // ★ 1.2.9d THE FLOOR (the user's strength ladder, 11-01: "under 30% was not visible" - 30 % seen, 20 % not): no mark is ever
+    // shown fainter than this; the wear raises it toward `alpha`; the thirds of its life fade it back down to this, then it is cleared.
+    // ★ 1.2.9f: = the FIRST of `markSteps`, set after the file is read - [marks] floor is RETIRED (read, ignored)
+    float markFloor    = 0.30f;
+    bool  markMinSeen  = false;      // the retired key was in the file (said once)
+    // ★ 1.2.9f THE LADDER (the user, 11-01, after ddabf on 1.2.9e: "the big one is the mark again, barely visible. Make it 100%
+    // when full, 75% for less, 50% and that 30% for barely used."): a mark's strength is ONE of four steps, by its wear share
+    // (MarkBaseAlpha). `[marks] strengths` - four values, rising, each in (0, 1]; the first is the floor, the last is full.
+    float markSteps[4] = { 0.30f, 0.50f, 0.75f, 1.00f };
+    bool  markAlphaSeen = false;     // the retired keys were in the file (said once)
+    bool  markFloorSeen = false;
 };
 
 Scales g_sc;
@@ -873,7 +1100,41 @@ static void LoadScalesIni()
             else if (_strnicmp(p, "[chance]",      8) == 0) sec = 6;
             else if (_strnicmp(p, "[aftermath]",  11) == 0) sec = 7;
             else if (_strnicmp(p, "[arousal]",     9) == 0) sec = 8;
+            else if (_strnicmp(p, "[performance]", 13) == 0) sec = 9;   // build 1.2.7
+            else if (_strnicmp(p, "[marks]",        7) == 0) sec = 10;  // build 1.2.9
             else logger::info("[SCALES] unknown section - ignored");
+            continue;
+        }
+        // ★ 1.2.9f: `[marks] strengths` is a LIST of four numbers - the one key of these files that is not a single number - so it
+        // is read here, before the one-number scan below would take only its first value. A bad list is refused WHOLE.
+        if (sec == 10 && _strnicmp(p, "strengths", 9) == 0 && !std::isalpha(static_cast<unsigned char>(p[9]))) {
+            const char* q = p + 9;
+            while (*q == ' ' || *q == '\t') ++q;
+            float v[4] = {};
+            int   n    = 0;
+            bool  ok   = *q == '=';
+            if (ok) ++q;
+            while (ok) {
+                while (*q == ' ' || *q == '\t' || *q == ',') ++q;
+                if (!*q || *q == ';' || *q == '#' || *q == '\n' || *q == '\r') break;
+                char* end = nullptr;
+                const double d = std::strtod(q, &end);
+                if (end == q || n >= 4) { ok = false; break; }
+                v[n++] = static_cast<float>(d);
+                q = end;
+            }
+            ok = ok && n == 4;
+            for (int i = 0; ok && i < 4; ++i)
+                if (!(v[i] > 0.0f && v[i] <= 1.0f) || (i > 0 && !(v[i] > v[i - 1]))) ok = false;
+            if (ok) {
+                for (int i = 0; i < 4; ++i) g_sc.markSteps[i] = v[i];
+                ++taken;
+            } else {
+                logger::info("[SCALES] [marks] strengths refused - four values, rising, each above 0 and at most 1 are needed (e.g. "
+                             "0.30, 0.50, 0.75, 1.00); kept {:.2f} / {:.2f} / {:.2f} / {:.2f}", g_sc.markSteps[0], g_sc.markSteps[1],
+                             g_sc.markSteps[2], g_sc.markSteps[3]);
+                ++refused;
+            }
             continue;
         }
         char key[32] = {};
@@ -949,11 +1210,26 @@ static void LoadScalesIni()
             fl("deficit",        g_sc.afterDeficit,  0.0f, 500.0f);
             fl("decay",          g_sc.afterDecay,    0.0f, 500.0f);
             fl("strapthreshold", g_sc.afterStrapMin, 0.0f, 5000.0f);
+            fl("heal",           g_sc.afterHeal,     0.0f, 1.0f);      // 1.2.6: a share, 0..1
         } else if (sec == 8) {
             in("nipple",   g_sc.arNipple,   0, 100);
             in("anal",     g_sc.arAnal,     0, 100);
             in("clitoris", g_sc.arClitoris, 0, 100);
             in("vaginal",  g_sc.arVaginal,  0, 100);
+        } else if (sec == 9) {
+            in("npcsperframe", g_sc.perFrame,  1, 64);
+            in("selfcheck",    g_sc.selfCheck, 0, 1);
+        } else if (sec == 10) {                                   // build 1.2.9: the skin marks
+            in("enabled",        g_sc.markOn,    0, 1);
+            // ★ 1.2.9f: alpha and floor are RETIRED - `strengths` holds both (its last value, its first): read, ignored, said once
+            if (!hit && _stricmp(key, "alpha") == 0) { hit = true; g_sc.markAlphaSeen = true; }
+            if (!hit && _stricmp(key, "floor") == 0) { hit = true; g_sc.markFloorSeen = true; }
+            in("tint",           g_sc.markTint,  0, 0xFFFFFF);
+            fl("hoursperphase",  g_sc.markHours, 0.0f, 500.0f);
+            if (!hit && _stricmp(key, "minstrength") == 0) g_sc.markMinSeen = true;   // 1.2.9d: retired - said once below
+            fl("minstrength",    g_sc.markMin,   0.0f, 1.0f);
+            fl("fullafter",      g_sc.markFull,  1.0f, 100.0f);
+            in("slavetatsguard", g_sc.markGuard, 0, 1);
         }
         if (!hit && sec) {
             logger::info("[SCALES] '{}' is not a key of that section - ignored", key);
@@ -971,8 +1247,19 @@ static void LoadScalesIni()
         g_sc.dampMult       *= g_sc.pace;
         g_sc.dampSealedMult *= g_sc.pace;
     }
+    // ★ 1.2.9f: the floor and full come from the ladder - its first step and its last
+    g_sc.markFloor = g_sc.markSteps[0];
+    g_sc.markAlpha = g_sc.markSteps[3];
     logger::info("[SCALES] {} value(s) taken, {} refused, pace x{:.2f}",
                  taken, refused, g_sc.pace);
+    if (g_sc.markMinSeen)
+        logger::info("[SCALES] [marks] minstrength is RETIRED since build 1.2.9d and is ignored - the first of [marks] strengths "
+                     "({:.2f}) is the faintest a mark is ever shown", g_sc.markFloor);
+    if (g_sc.markAlphaSeen || g_sc.markFloorSeen)
+        logger::info("[SCALES] [marks] {} RETIRED since build 1.2.9f and ignored - [marks] strengths ({:.2f} / {:.2f} / {:.2f} / "
+                     "{:.2f}) sets every strength: its first is the floor, its last is full",
+                     g_sc.markAlphaSeen && g_sc.markFloorSeen ? "alpha and floor are" : g_sc.markAlphaSeen ? "alpha is" : "floor is",
+                     g_sc.markSteps[0], g_sc.markSteps[1], g_sc.markSteps[2], g_sc.markSteps[3]);
 }
 
 
@@ -1123,6 +1410,7 @@ int CeilingFor(const char* cls, StrainTier t, const char* label)
     return c;
 }
 
+// ⛔ build 1.2.7: the edges below (phase[i] x mult) are also listed in WearBoundaries - change both together.
 int PhaseOf(StrainTier t, float hours, int ceiling)
 {
     if (t == kStrainNone) return 0;
@@ -1797,6 +2085,7 @@ constexpr float kDampMult = 2.0f;
 // TWO rates:
 //   1 partial  corset / gloves / boots / a TALL collar   mult 2.0 ceil 4
 //   2 full     anything carrying zad_DeviousSuit         mult 1.0 ceil 5
+// ⛔ build 1.2.7: these edges are also listed in WearBoundaries - change both together.
 int DampPhaseOf(float hours, int occl)
 {
     if (!g_scLoaded) LoadScalesIni();
@@ -1973,6 +2262,7 @@ bool IsTailPlug(const char* cls, const char* label, RE::TESObjectARMO* w)
 bool IsRopeDevice(RE::TESObjectARMO* w, const char* label)
 {
     if (const auto* kl = KeywordlessOf(w); kl && kl->rope) return true;   // Job B (Pama's nooses)
+    if (const auto* od = OwnDeviceOf(w)) return od->rope;                  // ★ VRCD (h70 D1): the RECORD says - never the name
     if (w) {
         for (int i = 0; i < 2; ++i) {                       // male, female
             const char* path = w->worldModels[i].GetModel();
@@ -2031,6 +2321,11 @@ Restraint RestraintOf(RE::TESObjectARMO* w)
     // Job B: no keywords to read - the record's row says. Only 1545 binds ("behind the back").
     if (const auto* kl = KeywordlessOf(w))
         return kl->handsBack ? Restraint::HandsBack : Restraint::None;
+    // ★ VRCD's own devices (h70 D1): what the ITEM does. A shackle binds nothing by itself - a CHAIN on it does,
+    // and VRChain reports that (its leash report) - so a shackle is None.
+    if (const auto* od = OwnDeviceOf(w))
+        return od->hands == OwnHands::Back ? Restraint::HandsBack
+             : od->hands == OwnHands::Front ? Restraint::HandsFront : Restraint::None;
 
     // ⛔ SPECIFIC FRONT KEYWORDS FIRST - and this ordering is a live bug fix.
     // The back[] list below contains zad_DeviousHeavyBondage, which is DD's
@@ -2421,7 +2716,7 @@ const char* MaterialLine(const char* name, bool& magical)
 const char* SlowLine(const char* cls, float hours)
 {
     if (!cls || !cls[0]) return nullptr;
-    const bool longWorn = hours >= 3.0f;
+    const bool longWorn = hours >= 3.0f;   // ⛔ build 1.2.7: 3 h is also in WearBoundaries - change both together
     if (!longWorn) return nullptr;
     // ⛔ THE OLD Gag* ROW IS GONE, and it was wrong for half the family: "the jaw
     // aches and the mouth has gone dry" is true of a ring gag and FALSE of a ball
@@ -2578,6 +2873,12 @@ RE::TESObjectARMO* PairedInventory(RE::TESObjectARMO* rendered)
 // already-resolved class, used only for the class-keyed fallback.
 std::string NameForDevice(std::uint32_t afid, RE::TESObjectARMO* w, const char* cls)
 {
+    // ★ VRCD (h70 D1, review M1): our own devices name THEMSELVES. The per-class DD name below is filed under the same class
+    // keys ("Collar" / "ArmCuffs" / "LegCuffs") by whatever DD device she wore earlier this session, and is only forgotten
+    // for zad_Devious* classes - so an Iron Chain Wrist Shackle was being called "Black Rope Wrist Cuffs", and the rope test
+    // (which reads the name) then made it rope: force and cut only, never key or lockpick.
+    if (w && OwnDeviceOf(w))
+        if (const char* n = w->GetName(); n && n[0]) return n;
     if (w) {
         {
             std::scoped_lock lk(g_mtx);
@@ -2715,21 +3016,34 @@ void EnsureStamped(std::uint32_t actorFid, std::uint32_t devFid, float nowDays,
     outRope = it->second.rope;
 }
 
+// ★ 2026-09-19 - NOBODY WEARING A DEVICE IS READING A CLOCK. This used to print the measured
+// figure ("22 minutes", "6 hours", "3 days") and the user saw what that does to roleplay twice:
+// NPCs answered with the number - "been in it 22min", "you lock me 34min" - which no restrained
+// person could possibly know to the minute, and the LLM latched onto it as the interesting fact.
+//
+// So the wear clock stays exact INSIDE the model - every phase, tier and ceiling still reads the
+// real elapsed hours - and only the TELLING is banded. ⛔ Do not "restore precision" here: the
+// escalation the LLM needs already arrives through the effect sentences, which change wording as
+// the phases climb. This line only has to place the device in time, roughly.
+//
+// ⚠ `backfilled` means the device was already on when we first looked, so the elapsed time is a
+// FLOOR: the band is appended with "at least", and the newest band is skipped entirely (a floor
+// can never honestly read as "just put on").
+// ⛔ build 1.2.7: these band edges are ALSO listed in WearBoundaries (beside PromptEntry) - the change-driven
+// refresh rebuilds an NPC's entry only when one of them comes due. A band added here and not there = a stale line.
 std::string HoursText(float h, bool backfilled)
 {
-    char buf[64];
-    const char* pre = backfilled ? "at least " : "";
-    if (h < 1.0f) {
-        const int m = (std::max)(1, static_cast<int>(h * 60.0f));
-        std::snprintf(buf, sizeof buf, "%s%d minute%s", pre, m, m == 1 ? "" : "s");
-    } else if (h < 48.0f) {
-        const int n = static_cast<int>(h + 0.5f);
-        std::snprintf(buf, sizeof buf, "%s%d hour%s", pre, n, n == 1 ? "" : "s");
-    } else {
-        const int d = static_cast<int>(h / 24.0f);
-        std::snprintf(buf, sizeof buf, "%s%d day%s", pre, d, d == 1 ? "" : "s");
-    }
-    return buf;
+    const char* band =
+        (h < 0.25f && !backfilled) ? "just put on"          :
+        h < 1.0f                   ? "on for a short while" :
+        h < 3.0f                   ? "on for a while"       :
+        h < 8.0f                   ? "on for several hours" :
+        h < 24.0f                  ? "on for most of a day" :
+        h < 72.0f                  ? "on for days"          :
+                                     "on for many days";
+    std::string s = band;
+    if (backfilled) s += " at least";
+    return s;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2772,6 +3086,13 @@ struct Entry {
 // long to enumerate three of ("Gold Ceremonial Collar, Iron Padded Arm
 // Cuffs..."), and the identity bullet directly above already gave the full
 // name - the handle only has to POINT at it.
+const char* NounOf(const char* cls, const char* label);
+// ★ VRCD (h70 D1): our own devices name themselves ("the wrist shackles", not "the arm cuffs").
+const char* OwnNounOr(RE::TESObjectARMO* w, const char* cls, const char* label)
+{
+    if (const auto* od = OwnDeviceOf(w); od && od->noun) return od->noun;
+    return NounOf(cls, label);
+}
 const char* NounOf(const char* cls, const char* label)
 {
     // ⚠ the one label-dependent case: the tongue-grip scold's bridle sits in
@@ -3142,32 +3463,23 @@ namespace {
 // that matches the .psc.
 void DispatchPapyrus(const char* fn, std::int32_t a1, std::int32_t a2, std::int32_t a3)
 {
-    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-    if (!vm) return;
-    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-    auto* args = RE::MakeFunctionArguments(std::move(a1), std::move(a2), std::move(a3));
-    vm->DispatchStaticCall("VRTE_DDZaZ_Equip", fn, args, cb);
-    delete args;
+    // Guarded for symmetry (report 54 s5) - VRTE_DDZaZ_Equip ships in this package.
+    VmCall::StaticIfPresent("VRTE_DDZaZ_Equip", fn, RE::MakeFunctionArguments(std::move(a1), std::move(a2), std::move(a3)),
+                            "the device pose/effect calls stay OFF");
 }
 
 void DispatchPapyrus(const char* fn, std::int32_t a1, std::int32_t a2)
 {
-    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-    if (!vm) return;
-    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-    auto* args = RE::MakeFunctionArguments(std::move(a1), std::move(a2));
-    vm->DispatchStaticCall("VRTE_DDZaZ_Equip", fn, args, cb);
-    delete args;
+    // Guarded for symmetry (report 54 s5) - VRTE_DDZaZ_Equip ships in this package.
+    VmCall::StaticIfPresent("VRTE_DDZaZ_Equip", fn, RE::MakeFunctionArguments(std::move(a1), std::move(a2)),
+                            "the device pose/effect calls stay OFF");
 }
 
 void DispatchPapyrus(const char* fn, std::int32_t a1)
 {
-    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-    if (!vm) return;
-    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-    auto* args = RE::MakeFunctionArguments(std::move(a1));
-    vm->DispatchStaticCall("VRTE_DDZaZ_Equip", fn, args, cb);
-    delete args;
+    // Guarded for symmetry (report 54 s5) - VRTE_DDZaZ_Equip ships in this package.
+    VmCall::StaticIfPresent("VRTE_DDZaZ_Equip", fn, RE::MakeFunctionArguments(std::move(a1)),
+                            "the device pose/effect calls stay OFF");
 }
 
 void SendCastEffect(RE::Actor* a, int strength, int count, const char* mode, Context ctx)
@@ -3420,9 +3732,48 @@ struct Residual {
     int    left    = 3;     // prompts still to show: 3 = the full line, 2 = easing, 1 = fading
     double shownAt = 0.0;   // real seconds when the countdown last moved; 0 = not seen yet
     float  startDay = 0.0f; // 1.3.0: when it began - the state file grades by elapsed life, not prompts
+    // ★ build 1.2.6 (2026-10-23): healing. `heals` counts the heals this residual took (0 = none - every
+    // line reads exactly as it did before 1.2.6); `healSrc` is the LAST one, already worded without a
+    // pronoun ("a healing spell from Telord" / "a healing potion" / "Sofia's own healing spell").
+    // ⚠ A heal moves startDay AND endDay earlier by the same amount, so the life keeps its length and the
+    // elapsed share - the stage words - jumps forward by exactly what was healed (LifeStage below).
+    int         heals = 0;
+    std::string healSrc;
+    float       healShift = 0.0f;   // 1.2.6b: game days the heals moved the life earlier in all (the original start =
+                                    // startDay + healShift) - so a stage can be compared with the unhealed reading
 };
 // (actor -> tier -> residual)
 std::unordered_map<std::uint32_t, std::unordered_map<int, Residual>> g_after;
+
+// The stage of an elapsed share of a life: the first third full (3), the second easing (2), the last fading (1).
+int StageOfShare(float frac)
+{
+    return frac < (1.0f / 3.0f) ? 3 : (frac < (2.0f / 3.0f) ? 2 : 1);
+}
+
+// ★ 1.3.0 / 1.2.6: the stage a residual SHOWS - FileStageOf (the state file), AftermathVisible and the heal read it.
+// An UNHEALED residual is graded exactly as before 1.2.6: by its elapsed life.
+// A HEALED one (1.2.6b, from the review):
+//  - its life was shifted earlier by the heals, so the elapsed share already jumped forward by what was healed;
+//  - it never shows the FULL line again (it was eased - the full-strength sentence no longer holds): at most 2;
+//  - ★ THE ANCHORED REFLOW IS NOT HEALED AWAY. Phase 5's first segment (reperfusion, the only anchored number in the
+//    model) is the blood coming back into a limb that was held still - not an injury a healing spell closes. While
+//    it runs (day < segADay) a healed phase-5 residual stays on the reperfusion line - but ONLY while the unhealed
+//    reading (the original start) is itself still on stage 3. ⛔ A heal never moves a stage BACKWARDS: with a tuned
+//    INI (reperfusion 5 h, deficit 1 h) the unhealed reading is already easing at +3 h, and the override must not
+//    drag it back to 3. ApplyHeal caps the cut so the life never ends before segADay.
+int LifeStage(const Residual& r, float day)
+{
+    const float span = r.endDay - r.startDay;
+    const int   base = StageOfShare(span > 0.0f ? (day - r.startDay) / span : 1.0f);
+    if (r.heals <= 0) return base;
+    if (r.phase >= 5 && r.segADay > 0.0f && day < r.segADay) {
+        const float start0   = r.startDay + r.healShift;      // where the unhealed life began
+        const int   unhealed = StageOfShare(span > 0.0f ? (day - start0) / span : 1.0f);
+        if (unhealed >= 3) return 3;
+    }
+    return (std::min)(base, 2);
+}
 
 // ★ THE DECAY / RE-EQUIP CREDIT (the user: "if someone get released, but put
 // back in right after, there is still residual pain... the scale gradually
@@ -3554,6 +3905,51 @@ const char* AftermathWitness(StrainTier t, int phase)
     return nullptr;
 }
 
+// ★ build 1.2.6 - WHAT A HEAL EASES, per tier: the sensation the after-state reports, named by where it is.
+// Read as "<a healing potion> has eased <this>". Physical fact, no pronouns, no numbers.
+// ⚠ nullptr = this tier is not healed at all: the SUIT tier is wet, softened skin cooling as it dries -
+// moisture, not an injury, and restoring health does not dry skin.
+// ★ 1.2.6b (the review): at PHASE 5 a heal shortens the DEFICIT, never the reflow she is feeling first (LifeStage
+// keeps the reperfusion line on), so the sentence names the weakness that is shortened - never "the ache" ahead of a
+// line that goes on to describe the reflow burning. Every phrase agrees with every stage line of its tier.
+const char* HealWhat(StrainTier t, int phase)
+{
+    // ⚠ 1.2.6c: no "left" and no device in these - the event frames them as "what the restraint left behind: <this>",
+    // and each sentence says that once.
+    if (phase >= 5) {
+        switch (t) {
+        case kStrainArms:  return "the weakness in the arms and hands";
+        case kStrainMitt:  return "the weakness in the hands";
+        case kStrainLimb:  return "the weakness in the legs and feet";
+        case kStrainClamp: return "the soreness where the grip was";
+        default: break;    // the other tiers never reach phase 5 (ceilings), the suit is never healed
+        }
+    }
+    switch (t) {
+    case kStrainArms:    return "the ache in the shoulders and arms";
+    case kStrainYoke:    return "the burn and ache across the shoulders";
+    case kStrainMitt:    return "the soreness in the hands and fingers";
+    case kStrainLimb:    return "the ache in the legs and feet";
+    case kStrainRope:    return "the stiffness under the rope marks";
+    case kStrainStrap:   return "the tenderness under the pressed line on the skin";
+    case kStrainGagOpen: return "the soreness in the jaw";
+    case kStrainGagFill: return "the soreness in the jaw";
+    case kStrainClamp:   return "the throb where the grip was";
+    default:             return nullptr;   // suit, none
+    }
+}
+
+// "a", "a and b", "a, b and c" - for the heal sentence and the heal event.
+std::string JoinAnd(const std::vector<std::string>& parts)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += (i + 1 == parts.size()) ? " and " : ", ";
+        out += parts[i];
+    }
+    return out;
+}
+
 
 // ⛔ CALLED FROM THE UNCONDITIONAL CHOKEPOINT, AND THAT IS THE WHOLE POINT.
 // EmitDeviceChange, thirty lines below the NoteOff call, is gated on
@@ -3566,9 +3962,19 @@ const char* AftermathWitness(StrainTier t, int phase)
 // tier, so the tired kneel (DrainPendingOff) reads the very same answer the after-state used - one
 // tier question, never two that could disagree. The phase is returned even where no after-state
 // line is written (a phase-1 device, a strap under its threshold).
-int NoteAftermath(RE::Actor* a, RE::TESObjectARMO* w, const Wear& worn, StrainTier* outTier)
+// ★ build 1.2.9 (the skin marks): `out` (optional) says whether THIS removal passed every after-state rule - phase >= 2,
+// the strap tier's `strapthreshold`, a tier with a line at all - plus the hours worn and the class exactly as this function
+// read them. The marks hang off that answer (MarkOf) instead of re-deriving the rules: no tier = no after-state = no mark,
+// which is the user's "no mark for no-pain gear".
+struct AfterOut {
+    bool  written = false;   // this removal left (or deepened) an after-state
+    float hours   = 0.0f;    // how long it was worn (game hours, the credit included - the same clock as the phase)
+    char  cls[64] = {};      // its class after ReclassByName
+};
+int NoteAftermath(RE::Actor* a, RE::TESObjectARMO* w, const Wear& worn, StrainTier* outTier, AfterOut* out = nullptr)
 {
     if (outTier) *outTier = kStrainNone;
+    if (out) *out = AfterOut{};
     if (!a || !w) return 0;
     if (!g_scLoaded) LoadScalesIni();
 
@@ -3583,6 +3989,10 @@ int NoteAftermath(RE::Actor* a, RE::TESObjectARMO* w, const Wear& worn, StrainTi
     // ★ 2026-09-13 (#299, the user: "change it"): the same name-keyed reclass Report applies, so the
     // wear clock, the after-state and the re-equip credit follow the class the LLM is told.
     ReclassByName(cls, sizeof cls, label);
+    if (out) {
+        out->hours = hours;
+        std::snprintf(out->cls, sizeof out->cls, "%s", cls);
+    }
 
     // ⚠ the rope flag comes from the STORED record, not re-derived: IsRopeDevice
     // falls back to the NAME, and the name map is session-only, so a reload
@@ -3631,10 +4041,14 @@ int NoteAftermath(RE::Actor* a, RE::TESObjectARMO* w, const Wear& worn, StrainTi
             r.left    = 3;                        // a fresh (or deeper) release starts over
             r.shownAt = 0.0;
             r.startDay = now;
+            r.heals   = 0;                        // 1.2.6: and so does its healing - the new strain was never healed
+            r.healSrc.clear();
+            r.healShift = 0.0f;
         }
         // what this tier had accumulated, for a re-equip inside the decay window
         g_credit[a->GetFormID()][static_cast<int>(t)] = Credit{ hours, now };
     }
+    if (out) out->written = true;                 // build 1.2.9: every after-state rule passed (MarkOf reads this)
 
     // ★ NO EVENT (2026-09-10). The Database is awareness only: the removal itself is the AddOn's
     // to narrate, and what the device did to the body is read from here by the 0790 prompt
@@ -3642,6 +4056,831 @@ int NoteAftermath(RE::Actor* a, RE::TESObjectARMO* w, const Wear& worn, StrainTi
     logger::info("[WORN] after-state 0x{:08X} tier {} phase {} - a 3-prompt block, at most {:.1f} game h",
                  a->GetFormID(), static_cast<int>(t), phase, dur);
     return phase;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ★★ build 1.2.9 (2026-10-31) - THE SKIN MARKS.
+// The user: 10-29 "Skin mark under the cuff/choker, with the opacity depending on the lenght the device was worn. Healing, so
+// that once a device is removed, the lasting effect can brought shorter by a healing spell, including the skin mark too." ·
+// 10-30 "yes, 12h per phase is right" · 10-31: Collygon - Battle Wounds is an OPTIONAL dependency; the UPPER ARMS for the arm
+// binders; the wrists / ankles are SimpleBleedoutKO's bands ("It was made for this"); no mark for no-pain gear; lip marks for
+// ZaZ gags only ("DD is mostly kinky, ZaZ is mostly punishment"). The look is C (10-24, "C is final").
+// Brief: Report/VRCD and DDAB Module/Research/2026-10-31_Collygon_Marks/02_Marks_Build_Brief_Base_1.2.9_2026-10-31.md.
+//
+// WHAT: a REAL removal (DrainPendingOff, right where NoteAftermath ran) that LEFT AN AFTER-STATE leaves a RaceMenu overlay
+// on the skin the device pressed - neck (collars), lip corners (ZaZ gags), upper arms (arm binders, yokes), wrists (wrist
+// cuffs, shackles, rope ties), ankles (leg cuffs, shackles). Strength by how long it was worn; life `[marks] hoursperphase`
+// (12) game hours per pain phase past the first; it fades by thirds of its life (x1.0, x0.6, x0.3, then cleared); every
+// heal that reaches her takes the share `[aftermath] heal` of what is left of its life, as it does for the after-state.
+// HOW (SBKO report 2026-10-26 §2, VR-proven): RaceMenu VR has no C++ overlay interface, so the DLL decides everything and a
+// small Papyrus helper (VRTE_DDZaZ_Marks.psc) runs RaceMenu's NiOverride natives - one texture write per mark life, then
+// key 8 (alpha) only, the slot cleared with SKEE's default.dds.
+// ⛔ THREADS: the helper is dispatched ONLY from MarksPoll, inside the 3 s DrainPendingOff SKSE task: never from an event
+//    sink, never with g_mtx held, never from a task that equips or Update3DModel's (KB: the SKSE task lock <-> RaceMenu's
+//    parallel morph freeze). ONE dispatch per actor carries all her due marks, and she is not dispatched again until that
+//    call answered (NoteMarkResult site 0) - one Papyrus stack per actor, so two marks can never race for one free slot.
+// ★ PERFORMANCE (the 1.2.7 rule): a poll with no mark due takes one lock and a few compares and dispatches nothing.
+// STATE: g_marks under g_mtx, in the co-save (record 'VDMK'); SKEE keeps the overlay itself (persist = true), and after a
+//    load each actor is reconciled once she has 3D (the current third's alpha, or cleared when over).
+// ⚠ The wrist / ankle bands (Textures/Actors/Character/Overlays/DDAB/) are SimpleBleedoutKO's VR-approved bands, which are
+//   DERIVED from Collygon's neck art: DEV COPIES for testing. The public release needs another route (built on the player's
+//   machine from their own Collygon, or our own art) - an open decision of the user's.
+// ═════════════════════════════════════════════════════════════════════════════
+enum MarkSite : int { kSiteNeck = 1, kSiteLipL = 2, kSiteLipR = 3, kSiteArmL = 4, kSiteArmR = 5, kSiteWrists = 6, kSiteAnkles = 7 };
+constexpr std::uint32_t kMarksRecordType = 'VDMK';   // VRTE DD Marks - a second record of this plugin's co-save
+constexpr std::uint32_t kMarksVersion    = 1;
+
+struct Mark {
+    std::string tex;               // the key-9 path the helper writes and looks for (MarkTexPath)
+    float  startDay   = 0.0f;      // GameDaysPassed when its life began (a heal / the test hook moves it earlier)
+    float  endDay     = 0.0f;      // ...and when it is over
+    float  baseAlpha  = 0.0f;      // [marks] alpha x the wear strength = the alpha of its first third
+    float  worn       = 0.0f;      // the wear (game h) of the removal that set that strength - for the log and the test
+    int    phase      = 0;         // the pain phase the device reached (2..5)
+    int    heals      = 0;
+    int    shown      = -1;        // on her skin as the helper last answered: 3 / 2 / 1 = that third, 0 = cleared,
+                                   // -1 = not on her skin, -2 = unknown (after a load - reconciled once she has 3D)
+    float  shownAlpha = -1.0f;
+    int    failStage  = -1;        // no free slot at this third - tried again at the next third (or after a load);
+                                   // 98 = its slot was lost twice (no more repaints until its next new write), 99 = no band
+    bool   repainted  = false;     // review fix 1c: its ONE repaint after a lost slot (-3) in this life is used
+    bool   plain      = false;     // 1.2.9b look test: painted with the PLAIN path (no leading backslash) right now
+    // ★ 1.2.9d THE MIGRATION: an older build painted this mark with Collygon's own file (or a lip corner, which has no art any
+    // more). `migrateFrom` = that OLD path - every slot holding it is CLEARED (by that path) before the mark is painted again with
+    // its DDAB path (`tex`); `retire` = the site has no art now (the lips): cleared, then dropped. Saved as the old path until done.
+    // ★ 1.2.9e "done" = the helper ANSWERED that old-path clear (NoteMarkResult case 2/3, stage 0) - never when the call is built.
+    std::string migrateFrom;
+    bool   retire     = false;
+    double born       = 0.0;       // NowSeconds() when made / renewed: a PARKED heal reaches only marks made after it arrived
+    std::string node;              // where the helper put it ("Face [Ovl13]") - for the log and the test
+};
+std::unordered_map<std::uint32_t, std::map<int, Mark>> g_marks;          // actor -> site -> mark, under g_mtx
+float  g_marksNextDay = std::numeric_limits<float>::infinity();          // the earliest day any third turns by itself
+bool   g_marksDirty   = false;                                           // a change outside the clock: one full pass
+std::unordered_set<std::uint32_t>         g_marksWaiting;                // work due, no 3D: probed each poll until loaded
+std::unordered_map<std::uint32_t, double> g_marksInFlight;               // actor -> NowSeconds() of her dispatch
+double g_marksLoadAt  = 0.0;                                             // NowSeconds() of the last kPostLoadGame / kNewGame
+bool   g_marksLoading = false;                                           // a save's marks were read, kPostLoadGame not seen yet
+std::unordered_set<std::uint64_t> g_marksToldNoBand;                     // (actor << 8 | site) whose -4 was logged (once)
+// ★ build 1.2.9b THE LOOK TEST (the user saw NO mark in his 11-01 ddabf run though RaceMenu held each texture in its slot):
+// actor -> look mode, set only by the test hook VRTEDD_DebugMarksLook. 1 = every live mark at FULL look C ([marks] alpha)
+// · 2 = the same + the Collygon marks re-made with the PLAIN path (no SlaveTats guard, her marks only) · absent = normal.
+// Session state (cleared at revert); restored by the hook's mode 0 - alpha back to the third's, the INI's paths back.
+// ★ 1.2.9c THE STRENGTH LADDER (the user, 11-01, after the look test: "Strength ladder test" - at full look C the marks showed, at
+// their normal strength ~0.24 they did not): the look carries its own alpha now (mode 1 at 0.50 / 0.40 / 0.30 / 0.20).
+// ★ 1.2.9f: ddabf 1.7.10 uses it for the four ladder steps (0.30 / 0.50 / 0.75 / 1.00, 6 s each); "full" = the last step now.
+struct MarksLook {
+    int   mode  = 0;       // 0 = normal play
+    float alpha = 0.5f;    // the alpha every live mark shows in a look mode
+};
+std::unordered_map<std::uint32_t, MarksLook> g_marksLook;
+MarksLook MarksLookLocked(std::uint32_t afid)   // caller holds g_mtx
+{
+    auto it = g_marksLook.find(afid);
+    return it == g_marksLook.end() ? MarksLook{} : it->second;
+}
+// After a load nothing is written for this long (SBKO report §2.4, our Research 03 §5.8: SKEE restores its co-save and each
+// actor's attach rebuilds her overlays first). An engine-ordering wait at the load boundary, not a cooldown on the marks.
+constexpr double kMarksSettleS = 5.0;
+// A dispatch whose Papyrus stack never answered (its call was refused or died) stops holding her back after this - a lost
+// callback, not a limit on how often she is painted (a healthy call answers within frames).
+constexpr double kMarksLostS   = 60.0;
+
+const char* MarkSiteWord(int s)
+{
+    switch (s) {
+    case kSiteNeck:   return "neck";
+    case kSiteLipL:   return "left lip corner";
+    case kSiteLipR:   return "right lip corner";
+    case kSiteArmL:   return "left upper arm";
+    case kSiteArmR:   return "right upper arm";
+    case kSiteWrists: return "wrists";
+    case kSiteAnkles: return "ankles";
+    default:          return "?";
+    }
+}
+// one word per site, for the test hook's line (VRTEDD_DebugMarks)
+const char* MarkSiteKey(int s)
+{
+    switch (s) {
+    case kSiteNeck:   return "neck";
+    case kSiteLipL:   return "lipL";
+    case kSiteLipR:   return "lipR";
+    case kSiteArmL:   return "armL";
+    case kSiteArmR:   return "armR";
+    case kSiteWrists: return "wrists";
+    case kSiteAnkles: return "ankles";
+    default:          return "?";
+    }
+}
+
+// ★ build 1.2.9d: the neck and upper-arm art came from Collygon's "Battle Wounds" - it now SHIPS IN DDAB, credited (the author on
+// LoversLab, topic 154719: "As long as proper credit is given, I don't mind at all"; the user, 11-01: "include them in DDAB and let's
+// add credit for his work"). Every path below is DDAB's own.
+
+// The art of a site, relative to Data/Textures/ (as NiOverride takes it) - ALL of it in DDAB's own folder since 1.2.9d:
+//   neck       DDAB_Neck_Strangled_F / _M     = Collygon's Face/Bruise - Strangled (F) / Bruise - Strangled (byte-identical)
+//   upper arms DDAB_UpperArm_L|R_F / _M       = Collygon's Body/Body - Left|Right Upper Arm (F) / (male) (byte-identical)
+//   wrists     DDAB_Wrist_Strangled_F / _M    = SimpleBleedoutKO's bands (projected from the neck art)
+//   ankles     DDAB_Ankle_Strangled_F / _M    = the same
+// The lip corners (2 / 3) have no art since 1.2.9c (no gag makes a mark). "DDAB_" in every FILE name: the slot matcher compares file
+// names only, so no other mod's copy of the same picture can be taken for ours.
+const char* MarkFile(int site, bool female)
+{
+    switch (site) {
+    case kSiteNeck:   return female ? "Actors\\Character\\Overlays\\DDAB\\DDAB_Neck_Strangled_F.dds"
+                                    : "Actors\\Character\\Overlays\\DDAB\\DDAB_Neck_Strangled_M.dds";
+    case kSiteArmL:   return female ? "Actors\\Character\\Overlays\\DDAB\\DDAB_UpperArm_L_F.dds"
+                                    : "Actors\\Character\\Overlays\\DDAB\\DDAB_UpperArm_L_M.dds";
+    case kSiteArmR:   return female ? "Actors\\Character\\Overlays\\DDAB\\DDAB_UpperArm_R_F.dds"
+                                    : "Actors\\Character\\Overlays\\DDAB\\DDAB_UpperArm_R_M.dds";
+    // ⚠ 1.2.9 (the review's second round): "DDAB_" in the FILE NAME - the slot matcher compares file names only, and
+    // SimpleBleedoutKO's test copies are named Wrist_Strangled_F.dds / Ankle_… too and can sit in Hands / Feet 4-5.
+    case kSiteWrists: return female ? "Actors\\Character\\Overlays\\DDAB\\DDAB_Wrist_Strangled_F.dds"
+                                    : "Actors\\Character\\Overlays\\DDAB\\DDAB_Wrist_Strangled_M.dds";
+    case kSiteAnkles: return female ? "Actors\\Character\\Overlays\\DDAB\\DDAB_Ankle_Strangled_F.dds"
+                                    : "Actors\\Character\\Overlays\\DDAB\\DDAB_Ankle_Strangled_M.dds";
+    default:          return nullptr;
+    }
+}
+
+// What the helper writes on key 9. ★ 1.2.9d: no path is under "Actors\Character\slavetats\" any more, so the SlaveTats trap
+// (SBKO report §2.6: SlaveTats takes such a slot as its own) cannot reach a mark and the leading-backslash guard is gone;
+// `[marks] slavetatsguard` is still read, and changes nothing.
+std::string MarkTexPath(int site, bool female)
+{
+    const char* f = MarkFile(site, female);
+    return f ? std::string(f) : std::string();
+}
+
+// ★ 1.2.9d THE MIGRATION: was this stored path painted by an older build (1.2.9 / 1.2.9b / 1.2.9c paint Collygon's own files under
+// slavetats\ - often with a leading backslash - and 1.2.9 the lip corners)? The sex of a stored path is in its name: "(F)" for
+// Collygon's, "_F." for DDAB's bands.
+bool MarkPathFemale(const std::string& tex)
+{
+    return tex.find("(F)") != std::string::npos || tex.find("_F.") != std::string::npos;
+}
+
+// Is this art installed and sane? Read ONCE per file per session (cached): the file through MO2's virtual Data (the Base
+// opens Data/SKSE/Plugins/... the same way), then its 128-byte DDS header - square and a power of two, which refuses the crash
+// class of Collygon's own 2094x2074 "Major Lip Wound (F)" (never one of ours) for any player whose files differ. `why` = the
+// reason when not. ⚠ g_texMtx is its own lock, held only for the map; it may be taken under g_mtx, never the other way round.
+std::mutex                            g_texMtx;
+std::unordered_map<std::string, bool> g_texOk;
+std::unordered_map<std::string, std::string> g_texWhy;
+bool MarkFileOk(const char* relIn, std::string* why = nullptr)
+{
+    if (!relIn) return false;
+    const char* rel = relIn;
+    while (*rel == '\\') ++rel;                                  // a stored, guarded path: the file is the same
+    {
+        std::scoped_lock lk(g_texMtx);
+        if (auto it = g_texOk.find(rel); it != g_texOk.end()) {
+            if (why) *why = g_texWhy[rel];
+            return it->second;
+        }
+    }
+    std::string p = std::string("Data/Textures/") + rel;
+    for (auto& c : p) if (c == '\\') c = '/';
+    bool        ok  = false;
+    std::string bad = "not found";
+    FILE* f = nullptr;
+    if (fopen_s(&f, p.c_str(), "rb") == 0 && f) {
+        unsigned char h[128] = {};
+        const std::size_t n = std::fread(h, 1, sizeof h, f);
+        std::fclose(f);
+        auto rd = [&h](int o) {
+            return static_cast<std::uint32_t>(h[o]) | (static_cast<std::uint32_t>(h[o + 1]) << 8) |
+                   (static_cast<std::uint32_t>(h[o + 2]) << 16) | (static_cast<std::uint32_t>(h[o + 3]) << 24);
+        };
+        if (n < sizeof h || std::memcmp(h, "DDS ", 4) != 0) {
+            bad = "is not a DDS file";
+        } else {
+            const std::uint32_t hgt = rd(12), wid = rd(16);
+            const bool pow2 = wid && hgt && (wid & (wid - 1)) == 0 && (hgt & (hgt - 1)) == 0;
+            if (wid != hgt || !pow2) bad = std::format("is {}x{} - not square / not a power of two, refused", wid, hgt);
+            else                     { ok = true; bad.clear(); }
+        }
+    }
+    std::scoped_lock lk(g_texMtx);
+    g_texOk[rel]  = ok;
+    g_texWhy[rel] = bad;
+    if (why) *why = bad;
+    return ok;
+}
+
+// RaceMenu's SKEE loaded (VR: skeevr.dll, SE / AE: skee64.dll)? Every mark needs it - its NiOverride natives do the painting.
+bool MarksRaceMenu()
+{
+    static const bool present = REX::W32::GetModuleHandleW(L"skeevr.dll") != nullptr ||
+                                REX::W32::GetModuleHandleW(L"skee64.dll") != nullptr;
+    return present;
+}
+
+// The helper script installed? (VmCall: a dispatch into a missing class is a CTD, KB / report 54.) ⚠ Only from a task -
+// where the dispatch runs; VmCall caches the answer per session and says it once when absent.
+bool MarksHelper()
+{
+    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+    return VmCall::ClassPresent(vm, "VRTE_DDZaZ_Marks", "the skin marks are not painted (DDAB's VRTE_DDZaZ_Marks.pex)");
+}
+
+// Its third now: 3 = the first third of its life, 2 = the second, 1 = the last, 0 = over (StageOfShare, the after-state's).
+int MarkStage(const Mark& m, float day)
+{
+    if (!(day < m.endDay)) return 0;
+    const float span = m.endDay - m.startDay;
+    return StageOfShare(span > 0.0f ? (day - m.startDay) / span : 1.0f);
+}
+
+// The alpha of a third (the brief: the first third x1.0, the second x0.6, the last x0.3, then cleared).
+// ★ 1.2.9d: the thirds fade WITHIN [floor, its strength] - never under the user's 30 % floor (11-01: "under 30% was not
+// visible"): the first third = its strength, the second = halfway down to the floor, the last = the floor, then it is cleared.
+// (1.2.9 - 1.2.9c: x1.0 / x0.6 / x0.3 of its strength - the last two thirds were invisible.)
+float MarkStageAlpha(const Mark& m, int stage)
+{
+    const float fl = (std::min)(g_sc.markFloor, m.baseAlpha);
+    switch (stage) {
+    case 3:  return m.baseAlpha;
+    case 2:  return fl + (m.baseAlpha - fl) * 0.5f;
+    case 1:  return fl;
+    default: return 0.0f;
+    }
+}
+
+// The next day this mark's third turns by itself (+inf = none left).
+float MarkNextEdge(const Mark& m, float day)
+{
+    const float span = m.endDay - m.startDay;
+    const float e[]  = { m.startDay + span / 3.0f, m.startDay + 2.0f * span / 3.0f, m.endDay };
+    float best = std::numeric_limits<float>::infinity();
+    for (const float d : e)
+        if (d > day && d < best) best = d;
+    return best;
+}
+
+void MarksRecomputeLocked(float day)   // caller holds g_mtx
+{
+    float best = std::numeric_limits<float>::infinity();
+    for (const auto& [afid, set] : g_marks)
+        for (const auto& [site, m] : set) best = (std::min)(best, MarkNextEdge(m, day));
+    g_marksNextDay = best;
+}
+
+// ★ 1.2.9b look test: the alpha she should show now - the third's (MarkStageAlpha), or full look C in a look mode.
+float MarkWantAlpha(const Mark& m, int stage, const MarksLook& look)
+{
+    if (look.mode >= 1 && stage > 0) return look.alpha;           // 1.2.9c: the look's own alpha (the strength ladder)
+    return MarkStageAlpha(m, stage);
+}
+// ...and whether it should be painted with the PLAIN path (look mode 2, Collygon sites only).
+// ⛔ 1.2.9d: every path is DDAB's own and plain - there is no guarded path to switch away from, so look mode 2 is mode 1.
+bool MarkWantPlain(int /*site*/, const MarksLook& /*look*/) { return false; }
+// The path without its leading backslash(es) - the SlaveTats guard taken off.
+std::string MarkPlainPath(const std::string& tex)
+{
+    std::size_t i = 0;
+    while (i < tex.size() && tex[i] == '\\') ++i;
+    return tex.substr(i);
+}
+// The path on her skin right now (the guarded one, or the plain one during look 2).
+std::string MarkPathNow(const Mark& m) { return m.plain ? MarkPlainPath(m.tex) : m.tex; }
+
+// Does this mark need the helper now? (caller holds g_mtx) `look` = her look-test mode (0 = normal play).
+bool MarkNeedsLocked(const Mark& m, int site, float day, const MarksLook& look)
+{
+    const bool onSkin = m.shown != -1 && m.shown != 0;          // 3 / 2 / 1, or unknown after a load
+    // ★ 1.2.9e: an older build's texture - its old-path clear is ALWAYS sent (on her skin or not: SKEE may hold it whatever
+    // the save said), and again until the helper ANSWERED that clear (NoteMarkResult, case 2/3, stage 0) - never forgotten
+    if (!m.migrateFrom.empty()) return true;
+    if (m.retire) return onSkin;                                // 1.2.9d: a site with no art any more (the lips): clear, drop
+    if (!MarkFileOk(m.tex.c_str())) return onSkin;              // its art is gone (uninstalled mid-save): clear it, then drop it
+    const int w = MarkStage(m, day);
+    if (w == 0) return onSkin;                                  // over: clear what is on her skin
+    // no free slot at this third (tried again at the next) · 98 its slot lost twice · 99 no band on this RaceMenu
+    // (review fix 2: 99 used to be retried at every full pass)
+    if (m.failStage == w || m.failStage >= 98) return false;
+    if (m.shown != w) return true;
+    if (m.plain != MarkWantPlain(site, look)) return true;                // 1.2.9b look test: the other path
+    return std::fabs(m.shownAlpha - MarkWantAlpha(m, w, look)) > 0.001f;  // the same third, stronger after a second removal
+}
+
+// Which skin a device presses, from its class and the tier the after-state used (NoteAftermath's own answer).
+int MarkSitesFor(RE::TESObjectARMO* w, const char* cls, StrainTier t, int out[2])
+{
+    if (!w || !cls || !cls[0]) return 0;
+    auto is = [cls](std::initializer_list<const char*> names) {
+        for (const char* s : names) if (_stricmp(cls, s) == 0) return true;
+        return false;
+    };
+    if (t == kStrainStrap) {
+        if (is({ "Collar" })) { out[0] = kSiteNeck; return 1; }        // DD / ZaZ / VRCD collars, posture and tall included
+        // ⚠ "Armbinder" / "HobbleSkirt" on the STRAP curve = DD's Submissive Arm / Leg Cuffs (a cuff keyword + a binding
+        // keyword, TierOfDevice): a cuff is a cuff, its mark is at the wrist / ankle.
+        if (is({ "ArmCuffs", "CuffsArms", "CuffsFront", "Armbinder" }))          { out[0] = kSiteWrists; return 1; }
+        if (is({ "LegCuffs", "CuffsLegs", "AnkleShackles", "HobbleSkirt" }))     { out[0] = kSiteAnkles; return 1; }
+        return 0;                                                       // Harness: no mark of its own in this build
+    }
+    if (t == kStrainArms || t == kStrainYoke || t == kStrainRope) {    // the arms / yoke tiers (and their rope twins)
+        if (is({ "Armbinder", "ArmbinderElbow", "ElbowTie", "Boxbinder", "HeavyBondage", "StraitJacket",
+                "Yoke", "YokeBB", "YokeFront" })) {
+            out[0] = kSiteArmL;
+            out[1] = kSiteArmR;
+            return 2;
+        }
+        return 0;
+    }
+    // ⛔ build 1.2.9c - NO LIP MARKS (the user, 11-01, after the look test on Heidi: "Drop the lip marks" - at full look C the
+    // neck, wrists, ankles and upper arms showed, "Nothing on the lip": Collygon's Left / Right Lip (F) art covers 0.18 % of the
+    // sheet, alpha max 196 / 149, against the neck band's 7 % / 239). No gag of any framework makes a mark now; the site ids 2 / 3
+    // stay reserved (MarkSite) and their art is never looked up. (1.2.9 marked the lip corners for ZaZ gags only.)
+    return 0;
+}
+
+// How strong a mark is, from how long it was worn (the user: "the opacity depending on the lenght the device was worn"):
+// the shortest wear that leaves one (strap: `strapthreshold`, 24 h - or its phase-2 edge if that is later; other tiers their
+// phase-2 edge, phase[0] x mult) gives `minstrength` (0.4) of look C; `fullafter` (3) times that wear gives all of it.
+// ★ 1.2.9d THE FLOOR: the ALPHA itself - floor + (full - floor) x w, w = clamp((hours - hStart) / ((fullafter - 1) x hStart), 0, 1),
+// floor = `[marks] floor` (0.30, the user's ladder: 30 % seen, 20 % not), full = `[marks] alpha` (look C, 0.50). The shortest
+// marking wear gives the floor, `fullafter` (3) times it gives full look C. (1.2.9 - 1.2.9c: `minstrength` x full - 0.20 at the start,
+// which he could not see.)
+// ★ 1.2.9f THE LADDER (the user, 11-01, after ddabf on 1.2.9e: "the big one is the mark again, barely visible. Make it 100% when
+// full, 75% for less, 50% and that 30% for barely used."): the same wear share w, but ONE of four steps instead of a ramp -
+// w < 1/3 -> the first (0.30, "barely used"), < 2/3 -> the second (0.50), < 1 -> the third (0.75), w = 1 -> the last (1.00, "full").
+// A cuff / collar (hStart 24 h, fullafter 3): 24-40 h 0.30 · 40-56 h 0.50 · 56-72 h 0.75 · 72 h+ 1.00. An armbinder (1 h): 1-1.67 h
+// 0.30 · -2.33 h 0.50 · -3 h 0.75 · 3 h+ 1.00. The steps = `[marks] strengths`.
+float MarkBaseAlpha(StrainTier t, float hours)
+{
+    const float* s = g_sc.markSteps;
+    float hStart = g_sc.phase[0] * g_sc.tier[t].mult;
+    if (t == kStrainStrap) hStart = (std::max)(hStart, g_sc.afterStrapMin);
+    if (!(hStart > 0.0f) || !(g_sc.markFull > 1.0f)) return s[3];
+    const float w = std::clamp((hours - hStart) / ((g_sc.markFull - 1.0f) * hStart), 0.0f, 1.0f);
+    if (w < 1.0f / 3.0f) return s[0];
+    if (w < 2.0f / 3.0f) return s[1];
+    if (w < 1.0f)        return s[2];
+    return s[3];
+}
+
+// ★ THE MARK IS MADE HERE - a REAL removal that left an after-state (DrainPendingOff, beside NoteAftermath: an SKSE task, no
+// lock held). Never the raw unequip, never a held strip, never the 3 s poll. Painted by the next MarksPoll (same task).
+// One mark per site per actor: a second removal on a marked site keeps the LONGER remaining life and the STRONGER alpha.
+void MarkOf(RE::Actor* a, RE::TESObjectARMO* w, StrainTier t, int phase, const AfterOut& ao)
+{
+    if (!a || !w || !ao.written || phase < 2) return;
+    if (!g_scLoaded) LoadScalesIni();
+    if (!g_sc.markOn || !(g_sc.markHours > 0.0f) || !(g_sc.markAlpha > 0.0f)) return;
+    const std::uint32_t afid = a->GetFormID();
+    if (afid == 0x14) return;                       // the player: not marked (no heal reaches her either - ApplyHeal)
+    int sites[2] = {};
+    const int n = MarkSitesFor(w, ao.cls, t, sites);
+    if (n == 0) return;
+    const char* dn = a->GetDisplayFullName();       // ⛔ law 18: names before the lock
+    const std::string her = dn ? dn : "";
+    if (a->IsDead()) {
+        logger::info("[MARKS] 0x{:08X} '{}': 0x{:08X} came off a dead body - no new mark (her body keeps what it has)",
+                     afid, her, w->GetFormID());
+        return;
+    }
+    if (!MarksRaceMenu()) return;                   // said once at the start (MarksInstallLog)
+    if (!MarksHelper()) return;                     // VmCall says it once
+    auto*       base   = a->GetActorBase();
+    const bool  female = base && base->IsFemale();
+    const float now    = GameDaysNow();
+    const double real  = NowSeconds();
+    const float alpha  = MarkBaseAlpha(t, ao.hours);                  // 1.2.9f: the ladder step of its wear (0.30 / 0.50 / 0.75 / 1.00)
+    const float lifeH  = g_sc.markHours * static_cast<float>(phase - 1);
+    for (int i = 0; i < n; ++i) {
+        const int site = sites[i];
+        std::string why;
+        if (!MarkFileOk(MarkFile(site, female), &why)) {
+            static bool told[8] = {};               // one line per site per session (MarksInstallLog named the files)
+            if (!told[site]) {
+                told[site] = true;
+                logger::info("[MARKS] {} marks are skipped - their art {} ({})", MarkSiteWord(site), why,
+                             "DDAB's own art, Textures/Actors/Character/Overlays/DDAB/");
+            }
+            continue;
+        }
+        const std::string tex = MarkTexPath(site, female);
+        const char* what = "made";
+        float left = lifeH;
+        float keptAlpha = alpha;
+        {
+            std::scoped_lock lk(g_mtx);
+            auto& set = g_marks[afid];
+            auto  it  = set.find(site);
+            if (it == set.end()) {
+                Mark m;
+                m.tex       = tex;
+                m.startDay  = now;
+                m.endDay    = now + lifeH / 24.0f;
+                m.baseAlpha = alpha;
+                m.worn      = ao.hours;
+                m.phase     = phase;
+                m.born      = real;
+                set.emplace(site, std::move(m));
+                g_marksDirty = true;
+            } else {
+                Mark& m = it->second;
+                bool changed = false;
+                if (lifeH / 24.0f > m.endDay - now) {          // the longer remaining life wins: a fresh life from now
+                    m.startDay  = now;
+                    m.endDay    = now + lifeH / 24.0f;
+                    m.heals     = 0;
+                    m.born      = real;
+                    changed     = true;
+                }
+                if (alpha > m.baseAlpha + 0.0005f) {           // ...and the stronger alpha
+                    m.baseAlpha = alpha;
+                    m.worn      = ao.hours;
+                    changed     = true;
+                }
+                if (changed) {                                 // a NEW write: its slot is looked for again (not a band
+                    if (m.failStage != 99) m.failStage = -1;   // that does not exist on this install)
+                    m.repainted = false;
+                }
+                m.phase = (std::max)(m.phase, phase);
+                left      = (m.endDay - now) * 24.0f;
+                keptAlpha = m.baseAlpha;
+                what      = changed ? "renewed" : "kept as it was (the mark already there is longer and stronger)";
+                if (changed) g_marksDirty = true;
+            }
+        }
+        logger::info("[MARKS] 0x{:08X} '{}' {} {}: alpha {:.3f} ({:.0f} % of full - worn {:.1f} h, tier {} phase {}), "
+                     "{:.1f} game h left of a {:.1f} h life",
+                     afid, her, MarkSiteWord(site), what, keptAlpha, 100.0f * keptAlpha / g_sc.markAlpha, ao.hours,
+                     static_cast<int>(t), phase, left, lifeH);
+    }
+}
+
+// ★ THE HEAL (ApplyHeal, under g_mtx): the same share of what is LEFT of each mark's life, its life moved earlier as the
+// after-state's is, so its third jumps forward and the next MarksPoll writes the lower alpha. A PARKED heal released now
+// reaches only the marks made after it arrived (the older ones took it when it arrived). Returns the receipt.
+std::string MarksHealLocked(std::uint32_t afid, float now, float share, bool fromPark, double parkedAt, int& count)
+{
+    count = 0;
+    std::string r;
+    auto im = g_marks.find(afid);
+    if (im == g_marks.end() || !(share > 0.0f)) return r;
+    for (auto& [site, m] : im->second) {
+        if (!(now < m.endDay)) continue;
+        if (fromPark && m.born < parkedAt) continue;
+        const float cut = (m.endDay - now) * share;
+        if (!(cut > 0.0f)) continue;
+        const float before = (m.endDay - now) * 24.0f;
+        const int   st0    = MarkStage(m, now);
+        m.endDay   -= cut;
+        m.startDay -= cut;
+        ++m.heals;
+        const int st1 = MarkStage(m, now);
+        ++count;
+        r += std::format(" | {}: {:.2f} h left -> {:.2f} h, third {} -> {} (alpha {:.3f})", MarkSiteWord(site), before,
+                         (m.endDay - now) * 24.0f, st0, st1, MarkStageAlpha(m, st1));
+        g_marksDirty = true;
+    }
+    return r;
+}
+
+// ★ THE POLL'S MARK CHECK (the 3 s DrainPendingOff task: an SKSE task, no lock held). Dispatches the helper for every actor
+// whose mark is due - a new mark, a third that turned, a heal, the end of a life, a reconcile after a load - but only while
+// she has 3D (otherwise she waits, probed each poll, until she is loaded again).
+// ★ QUIET = FREE: no marks, or none due, nothing changed and nobody waiting -> one lock, a few compares, nothing dispatched.
+void MarksPoll()
+{
+    const double real = NowSeconds();
+    float day  = 0.0f;
+    bool  full = false;
+    std::vector<std::uint32_t> probe;
+    {
+        std::scoped_lock lk(g_mtx);
+        if (g_marks.empty()) {                                     // ★ the common case
+            g_marksWaiting.clear();
+            return;
+        }
+        // a load is settling (engine ordering, above) - counted from kPostLoadGame, the END of the load (review fix 3)
+        if (g_marksLoading || real - g_marksLoadAt < kMarksSettleS) return;
+        day  = GameDaysNow();
+        full = g_marksDirty || !(day < g_marksNextDay);
+        if (!full) {
+            if (g_marksWaiting.empty()) return;                    // ★ a quiet poll: nothing due, nothing dispatched
+            probe.assign(g_marksWaiting.begin(), g_marksWaiting.end());
+        }
+    }
+    if (!full) {                                                   // only someone waiting for her 3D: is any loaded now?
+        bool any = false;
+        for (const auto fid : probe) {
+            auto* f = RE::TESForm::LookupByID(fid);
+            auto* a = f ? f->As<RE::Actor>() : nullptr;
+            if (!a || a->Is3DLoaded()) { any = true; break; }      // gone counts too: the pass drops her records
+        }
+        if (!any) return;
+    }
+
+    // ── 1. who needs the helper (and the records that need nothing any more go) ──
+    std::vector<std::uint32_t> who;
+    std::vector<std::uint32_t> lost;
+    bool busy = false;                                             // someone due is still waiting for her last call's answer
+    {
+        std::scoped_lock lk(g_mtx);
+        g_marksDirty = false;
+        for (auto ia = g_marks.begin(); ia != g_marks.end();) {
+            auto& set = ia->second;
+            for (auto im = set.begin(); im != set.end();) {
+                const Mark& m = im->second;
+                const bool onSkin = m.shown != -1 && m.shown != 0;
+                // over, nothing on her - ★ 1.2.9e: never while its older build's texture still waits for its own clear's answer
+                if (!onSkin && m.migrateFrom.empty() && (m.retire || MarkStage(m, day) == 0 || !MarkFileOk(m.tex.c_str())))
+                    im = set.erase(im);
+                else ++im;
+            }
+            if (set.empty()) {
+                g_marksWaiting.erase(ia->first);
+                ia = g_marks.erase(ia);
+                continue;
+            }
+            bool need = false;
+            const MarksLook look = MarksLookLocked(ia->first);
+            for (const auto& [site, m] : set)
+                if (MarkNeedsLocked(m, site, day, look)) { need = true; break; }
+            if (need) {
+                if (auto fl = g_marksInFlight.find(ia->first); fl != g_marksInFlight.end()) {
+                    if (real - fl->second < kMarksLostS) { busy = true; ++ia; continue; }   // her last call has not answered yet
+                    g_marksInFlight.erase(fl);
+                    lost.push_back(ia->first);
+                }
+                who.push_back(ia->first);
+            } else {
+                g_marksWaiting.erase(ia->first);
+            }
+            ++ia;
+        }
+        if (busy) g_marksDirty = true;                             // her turn comes on the next poll, once she answered
+    }
+    for (const auto fid : lost)
+        logger::info("[MARKS] 0x{:08X}: the helper never answered her last call ({:.0f} s) - sent again", fid, kMarksLostS);
+
+    // ── 2. her state, read with no lock held ──
+    struct Job { std::uint32_t afid = 0; bool gone = false, dead = false, loaded = false; std::string name; };
+    std::vector<Job> jobs;
+    jobs.reserve(who.size());
+    for (const auto fid : who) {
+        Job j;
+        j.afid  = fid;
+        auto* f = RE::TESForm::LookupByID(fid);
+        auto* a = f ? f->As<RE::Actor>() : nullptr;
+        if (!a) j.gone = true;
+        else {
+            j.dead   = a->IsDead();
+            j.loaded = a->Is3DLoaded() && !a->IsDisabled();
+            const char* dn = a->GetDisplayFullName();
+            j.name   = dn ? dn : "";
+        }
+        jobs.push_back(std::move(j));
+    }
+
+    // ── 3. the ops, under the lock: 1 = paint (claims the slot / finds it, the texture only if new, then the look),
+    //       2 = alpha only (key 8), 3 = clear (default.dds + the keys removed) ──
+    struct Call { std::uint32_t afid; std::string ops; std::string name; int n; };
+    std::vector<Call> calls;
+    std::vector<std::pair<std::string, std::uint32_t>> dropped;    // (why, actor) - logged after the lock
+    {
+        std::scoped_lock lk(g_mtx);
+        for (const auto& j : jobs) {
+            auto ia = g_marks.find(j.afid);
+            if (ia == g_marks.end()) continue;
+            if (j.gone || j.dead) {
+                dropped.emplace_back(j.gone ? std::string("is gone") : "'" + j.name + "' is dead - the overlay stays on her body",
+                                     j.afid);
+                g_marksWaiting.erase(j.afid);
+                g_marks.erase(ia);
+                continue;
+            }
+            if (!j.loaded) { g_marksWaiting.insert(j.afid); continue; }
+            g_marksWaiting.erase(j.afid);
+            std::string ops;
+            int n = 0;
+            const MarksLook look = MarksLookLocked(j.afid);               // 1.2.9b: the look test (mode 0 = normal play)
+            for (auto& [site, m] : ia->second) {
+                if (!MarkNeedsLocked(m, site, day, look)) continue;
+                const bool artOk = MarkFileOk(m.tex.c_str());
+                const int  w     = (artOk && !m.retire) ? MarkStage(m, day) : 0;
+                const bool onSkin    = m.shown != -1 && m.shown != 0;
+                const bool wantPlain = MarkWantPlain(site, look);
+                const std::string texWant = wantPlain ? MarkPlainPath(m.tex) : m.tex;
+                auto add = [&](int op, int stage, float alpha, const std::string& tex) {
+                    ops += std::format("{}{}|{}|{}|{:.4f}|{}", ops.empty() ? "" : ";", op, site, stage, alpha, tex);
+                    ++n;
+                };
+                if (!m.migrateFrom.empty()) {
+                    // ★ 1.2.9d THE MIGRATION: clear EVERY slot holding the older build's texture BY ITS OWN PATH (the helper matches
+                    // the file name - Collygon's, never ours), then paint the DDAB one fresh - or nothing more when over / retired.
+                    // Never an old Collygon texture left behind in a slot.
+                    // ★ 1.2.9e: the clear is ALWAYS sent (not only when the save said "on her skin"), and migrateFrom is NOT
+                    // cleared here - only the helper's answer to this clear does that (NoteMarkResult, case 2/3, stage 0). A call
+                    // not sent, lost (the 60 s resend), answered "no 3D", or a save landing first: the next pass sends it again,
+                    // and SaveMarks keeps writing the old path, so the next load migrates it again.
+                    add(3, 0, 0.0f, m.migrateFrom);
+                    if (w > 0) {
+                        add(1, w, MarkWantAlpha(m, w, look), texWant);
+                        m.plain = wantPlain;
+                    }
+                } else if (w == 0) {
+                    add(3, 0, 0.0f, MarkPathNow(m));                      // over (or its art is gone): clear
+                } else if (onSkin && m.plain != wantPlain) {
+                    // the look test's path switch: clear what is on her skin, then paint it fresh with the other path - the
+                    // helper finds its slot by FILE NAME, so a plain paint over the guarded slot would never rewrite key 9
+                    add(3, 0, 0.0f, MarkPathNow(m));
+                    add(1, w, MarkWantAlpha(m, w, look), texWant);
+                    m.plain = wantPlain;
+                } else {
+                    add(m.shown >= 1 ? 2 : 1, w, MarkWantAlpha(m, w, look), texWant);
+                    if (m.shown < 1) m.plain = wantPlain;                 // a fresh paint uses the wanted path
+                }
+            }
+            if (n == 0) continue;
+            g_marksInFlight[j.afid] = real;
+            calls.push_back(Call{ j.afid, std::move(ops), j.name, n });
+        }
+        MarksRecomputeLocked(day);
+    }
+    for (const auto& [why, fid] : dropped)
+        logger::info("[MARKS] 0x{:08X} {}: her mark record(s) dropped", fid, why);
+
+    // ── 4. dispatch, no lock held: ONE call per actor (her marks run in order on one Papyrus stack) ──
+    if (!g_scLoaded) LoadScalesIni();
+    for (const auto& c : calls) {
+        const bool sent = VmCall::StaticIfPresent("VRTE_DDZaZ_Marks", "Apply",
+            RE::MakeFunctionArguments(static_cast<std::int32_t>(c.afid), static_cast<std::int32_t>(g_sc.markTint),
+                                      std::string(c.ops)),
+            "the skin marks are not painted (DDAB's VRTE_DDZaZ_Marks.pex)");
+        if (!sent) {
+            std::scoped_lock lk(g_mtx);
+            g_marksInFlight.erase(c.afid);
+            continue;
+        }
+        logger::info("[MARKS] 0x{:08X} '{}': {} mark(s) sent to the helper ({})", c.afid, c.name, c.n, c.ops);
+    }
+}
+
+// The co-save (OnSave / OnLoad): marks outlive a save (12-48 game h). Record 'VDMK' v1: actors, then per mark its site, life,
+// strength, phase, heals, whether it is on her skin, and its texture path (what the helper must find again after the load).
+void SaveMarks(SKSE::SerializationInterface* intf)
+{
+    if (!intf->OpenRecord(kMarksRecordType, kMarksVersion)) {
+        logger::warn("[MARKS] could not open the save record - the marks will not be reconciled after a load.");
+        return;
+    }
+    std::scoped_lock lk(g_mtx);
+    std::uint32_t nA = 0, nM = 0;
+    for (const auto& [afid, set] : g_marks)
+        if (!set.empty()) ++nA;
+    intf->WriteRecordData(&nA, sizeof nA);
+    for (const auto& [afid, set] : g_marks) {
+        if (set.empty()) continue;
+        const std::uint32_t n = static_cast<std::uint32_t>(set.size());
+        intf->WriteRecordData(&afid, sizeof afid);
+        intf->WriteRecordData(&n, sizeof n);
+        for (const auto& [site, m] : set) {
+            const std::int32_t  s     = site;
+            const std::int32_t  ph    = m.phase;
+            const std::int32_t  heals = m.heals;
+            const std::uint8_t  on    = (m.shown != -1 && m.shown != 0) ? 1 : 0;
+            // ★ 1.2.9d: a migration not done yet saves the OLD path - the next load finds it again (and clears it)
+            const std::string&  texOut = m.migrateFrom.empty() ? m.tex : m.migrateFrom;
+            const std::uint32_t len   = static_cast<std::uint32_t>(texOut.size());
+            intf->WriteRecordData(&s, sizeof s);
+            intf->WriteRecordData(&m.startDay, sizeof m.startDay);
+            intf->WriteRecordData(&m.endDay, sizeof m.endDay);
+            intf->WriteRecordData(&m.baseAlpha, sizeof m.baseAlpha);
+            intf->WriteRecordData(&m.worn, sizeof m.worn);
+            intf->WriteRecordData(&ph, sizeof ph);
+            intf->WriteRecordData(&heals, sizeof heals);
+            intf->WriteRecordData(&on, sizeof on);
+            intf->WriteRecordData(&len, sizeof len);
+            if (len) intf->WriteRecordData(texOut.data(), len);
+            ++nM;
+        }
+    }
+    logger::info("[MARKS] saved {} mark(s) on {} actor(s).", nM, nA);
+}
+
+void LoadMarks(SKSE::SerializationInterface* intf, std::uint32_t version)
+{
+    if (version != kMarksVersion) {
+        logger::warn("[MARKS] save record version {} is not {} - discarded.", version, kMarksVersion);
+        return;
+    }
+    std::scoped_lock lk(g_mtx);
+    g_marks.clear();
+    g_marksWaiting.clear();
+    g_marksInFlight.clear();
+    std::uint32_t nA = 0, kept = 0, migrated = 0, noPath = 0;
+    if (intf->ReadRecordData(&nA, sizeof nA) != sizeof nA) return;
+    for (std::uint32_t i = 0; i < nA; ++i) {
+        std::uint32_t afid = 0, n = 0;
+        intf->ReadRecordData(&afid, sizeof afid);
+        intf->ReadRecordData(&n, sizeof n);
+        std::uint32_t newA = 0;
+        const bool okA = intf->ResolveFormID(afid, newA);      // ⚠ FormIDs are per-playthrough (load order changes)
+        for (std::uint32_t k = 0; k < n; ++k) {
+            std::int32_t  s = 0, ph = 0, heals = 0;
+            float         st = 0.0f, en = 0.0f, al = 0.0f, wo = 0.0f;
+            std::uint8_t  on = 0;
+            std::uint32_t len = 0;
+            intf->ReadRecordData(&s, sizeof s);
+            intf->ReadRecordData(&st, sizeof st);
+            intf->ReadRecordData(&en, sizeof en);
+            intf->ReadRecordData(&al, sizeof al);
+            intf->ReadRecordData(&wo, sizeof wo);
+            intf->ReadRecordData(&ph, sizeof ph);
+            intf->ReadRecordData(&heals, sizeof heals);
+            intf->ReadRecordData(&on, sizeof on);
+            if (intf->ReadRecordData(&len, sizeof len) != sizeof len || len > 1024) {
+                logger::warn("[MARKS] the save record is damaged - the rest of it is discarded.");
+                MarksRecomputeLocked(GameDaysNow());
+                return;
+            }
+            std::string tex(len, '\0');
+            if (len) intf->ReadRecordData(tex.data(), len);
+            if (!okA || s < kSiteNeck || s > kSiteAnkles) continue;
+            if (tex.empty()) { ++noPath; continue; }            // ★ 1.2.9e: no stored path - nothing to find or clear by: dropped
+            Mark m;
+            // ★ 1.2.9d THE MIGRATION: a path that is not THIS build's path for its site was painted by an older build (Collygon's
+            // own file, or a lip corner): remember it to clear every slot holding it, and repaint with the DDAB path - or, for a
+            // site with no art any more, clear it and drop the record. The sex is in the stored file's name.
+            {
+                const std::string now = MarkTexPath(s, MarkPathFemale(tex));
+                if (now.empty()) {
+                    m.migrateFrom = tex;
+                    m.retire      = true;
+                    ++migrated;
+                } else if (_stricmp(now.c_str(), tex.c_str()) != 0) {
+                    m.migrateFrom = tex;
+                    tex           = now;
+                    ++migrated;
+                }
+            }
+            m.tex       = std::move(tex);
+            m.startDay  = st;
+            m.endDay    = en;
+            // ★ 1.2.9d: never under the floor - a mark an older build made (1.2.9 - 1.2.9c: 0.20 at the shortest wear) is lifted
+            // ★ 1.2.9f: an older build's record KEEPS its saved strength (lifted to the floor) - never re-derived from its wear.
+            // 1.2.9 - 1.2.9e capped every mark at 0.50, but none stays there for good: a mark lives at most 12 h x (ceiling - 1)
+            // = 48 game h (the arms tier), then it is cleared, and a new removal on its site renews it with the stronger ladder step.
+            m.baseAlpha = (std::max)(al, (std::min)(g_sc.markFloor, g_sc.markAlpha));
+            m.worn      = wo;
+            m.phase     = ph;
+            m.heals     = heals;
+            m.shown     = on ? -2 : -1;                         // -2: SKEE restored it - reconciled once she has 3D
+            g_marks[newA][s] = std::move(m);
+            ++kept;
+        }
+    }
+    g_marksDirty   = true;
+    g_marksLoading = true;                                      // review fix 3: the settle starts at kPostLoadGame (NoteGameLoaded)
+    MarksRecomputeLocked(GameDaysNow());
+    logger::info("[MARKS] loaded {} mark(s) on {} actor(s) - each is reconciled once she has 3D (SKEE restored the overlays "
+                 "itself; nothing is written until {:.0f} s after the load has finished){}{}", kept, g_marks.size(), kMarksSettleS,
+                 migrated ? std::format(" - {} of them painted by an older build (Collygon's own file / a lip corner): cleared by "
+                                        "their own path and painted again with DDAB's", migrated)
+                          : std::string(),
+                 noPath ? std::format(" - {} record(s) with no texture path dropped (nothing to find or clear them by)", noPath)
+                        : std::string());
+}
+
+// Once at kDataLoaded (Install): what the marks can use in this game, said in one place.
+void MarksInstallLog()
+{
+    if (!g_scLoaded) LoadScalesIni();
+    if (!g_sc.markOn) {
+        logger::info("[MARKS] skin marks OFF ([marks] enabled = 0)");
+        return;
+    }
+    const bool rm = MarksRaceMenu();
+    // ★ 1.2.9d: ALL the art is DDAB's own (Textures/Actors/Character/Overlays/DDAB/) - no Collygon check any more
+    int have = 0, need = 0;
+    std::string missing;
+    for (int site = kSiteNeck; site <= kSiteAnkles; ++site) {
+        if (site == kSiteLipL || site == kSiteLipR) continue;   // 1.2.9c: no lip marks - no art
+        for (const bool fem : { true, false }) {
+            const char* f = MarkFile(site, fem);
+            std::string why;
+            const bool ok = MarkFileOk(f, &why);
+            ++need;
+            have += ok ? 1 : 0;
+            if (!ok) missing += std::format(" | {} {}", f, why);
+        }
+    }
+    // ★ 1.2.9e credit: the author is AltNameByeee ("Collygon" is only the package's name)
+    logger::info("[MARKS] skin marks: RaceMenu {} | DDAB's mark art {} ({}/{} files: neck, upper arms, wrists, ankles; the neck and "
+                 "upper-arm art from Battle Wounds by AltNameByeee - with thanks) | strengths {:.2f} / {:.2f} / {:.2f} / {:.2f} by wear "
+                 "(the shortest marking wear -> the first, the floor; {:.1f}x it -> the last, full) tint 0x{:06X}, {:.1f} game h per pain "
+                 "phase past the first{}",
+                 rm ? "loaded" : "NOT loaded - no mark is ever painted",
+                 have == need ? "installed" : have == 0 ? "NOT installed - no mark is painted" : "PARTLY installed - the missing ones are skipped",
+                 have, need, g_sc.markSteps[0], g_sc.markSteps[1], g_sc.markSteps[2], g_sc.markSteps[3], g_sc.markFull, g_sc.markTint,
+                 g_sc.markHours, missing);
 }
 
 // ★ THE RE-EQUIP CREDIT (the user: "if someone get released, but put back in
@@ -3858,6 +5097,57 @@ void SendShock(RE::Actor* a, int count, int sites)
 // NPC there is no event in existence to subscribe to (Report 26 §1.2). What DD
 // does leave behind is state: zadVibratorFaction membership while a vibration
 // runs, and a shock magic effect while a jolt lands. Those we can see.
+// ★★ build 1.2.8 (2026-10-31) - OUT COLD, read from what the knock-out mods PUBLISH, not only from the actor's life state.
+// The user's first `ddabf` run (10-31 11:13, Zora Fair-Child): Papyrus SetUnconscious(True), Papyrus IsUnconscious() read
+// True - and this Base's a->IsUnconscious() never saw it (no wake edge in the log). That call reads the ActorState lifeState
+// bitfield, which KNOWLEDGEBASE records as intermittently GARBAGE in VR (2026-07-12: 9 for a living follower). The two
+// knock-out mods of this load order publish their state in a FACTION, and a faction read is reliable:
+//   SimpleBleedoutKO  SBKO_StateFaction       SimpleBleedoutKO_001.esp 0x803  rank 10 = knocked out (3 / 2 / 1 = coming to)
+//   VRTouchEvents     VRTE_ChokeStateFaction  VRTouchEvents.esp        0x804  rank 5  = in its knock-out slot
+// (the user, 10-29: "SBKO will go with the unconscious tag" - SBKO holds rank 10 for as long as she is out, too).
+// The engine's own states stay in the OR: they may be right, and a mod we do not know may only set those.
+// Bits (the log and the ddabf test hook): 1 = SBKO rank 10 · 2 = VRTE rank 5 · 4 = IsUnconscious() · 8 = IsBleedingOut().
+std::uint32_t OutColdBits(RE::Actor* a)
+{
+    if (!a) return 0;
+    static RE::TESFaction* sbko  = nullptr;
+    static RE::TESFaction* vrte  = nullptr;
+    static bool            tried = false;
+    if (!tried) {
+        tried = true;
+        if (auto* dh = RE::TESDataHandler::GetSingleton()) {
+            sbko = dh->LookupForm<RE::TESFaction>(0x803, "SimpleBleedoutKO_001.esp");
+            vrte = dh->LookupForm<RE::TESFaction>(0x804, "VRTouchEvents.esp");
+        }
+        logger::info("[WORN] out-cold signals: SimpleBleedoutKO's SBKO_StateFaction {}, VRTouchEvents' VRTE_ChokeStateFaction {} "
+                     "(+ the engine's unconscious / bleedout states)",
+                     sbko ? "found" : "not loaded", vrte ? "found" : "not loaded");
+    }
+    std::uint32_t b = 0;
+    if (sbko && a->GetFactionRank(sbko, false) >= 10) b |= 1u;
+    if (vrte && a->GetFactionRank(vrte, false) == 5) b |= 2u;
+    if (a->IsUnconscious()) b |= 4u;
+    if (a->IsBleedingOut()) b |= 8u;
+    return b;
+}
+
+// D3's question - "is she out cold?" - asked one way everywhere (the five sites that used IsUnconscious() alone).
+bool IsOutCold(RE::Actor* a)
+{
+    return OutColdBits(a) != 0;
+}
+
+std::string OutColdWords(std::uint32_t b)
+{
+    std::string s;
+    auto add = [&](const char* w) { s += (s.empty() ? "" : " + "); s += w; };
+    if (b & 1u) add("SimpleBleedoutKO rank 10");
+    if (b & 2u) add("VRTouchEvents KO rank 5");
+    if (b & 4u) add("engine unconscious");
+    if (b & 8u) add("engine bleedout");
+    return s.empty() ? std::string("awake") : s;
+}
+
 void ReEvaluate(RE::Actor* a)
 {
     if (!a) return;
@@ -3879,7 +5169,8 @@ void ReEvaluate(RE::Actor* a)
     // at 2.5 % each killed her inside it, the bleedout played on a ragdoll, and the line said she
     // "got back up". State is still TRACKED below (so no edge is reported late when she wakes),
     // but no line goes out and the arousal lane does not fire.
-    const bool ko  = a->IsUnconscious();
+    const std::uint32_t koBits = OutColdBits(a);   // ★ 1.2.8: the knock-out mods' factions first (see OutColdBits)
+    const bool ko  = koBits != 0;
     const bool vib = fac && a->IsInFaction(fac);
     // 02C0C0 zad_effElectroShock - the ShockEffect spell DD RemoteCasts for a real jolt (zadLibs
     // :2516, zadEventPeriodicShocker :26).
@@ -3910,8 +5201,13 @@ void ReEvaluate(RE::Actor* a)
     // the Copper Wrist Cuffs Front were still locked on. VRTouchEvents' KO ragdolls her and the
     // get-up resets the animation graph; Devious Devices re-evaluates its bound-arm animation sets
     // only on its own equip events. First pass with the KO cleared: ask DD to re-evaluate.
+    // ★ 1.2.8: BOTH edges are logged, with what was read and the raw life state, so a run shows what this Base sees.
+    if (!st.wasKo && ko)
+        logger::info("[WORN] 0x{:08X} is out cold ({}; life state {}) - nothing is narrated or done to her until she wakes",
+                     fid, OutColdWords(koBits), static_cast<int>(a->GetLifeState()));
     if (st.wasKo && !ko) {
-        logger::info("[WORN] 0x{:08X} woke up - asking Devious Devices to re-apply the bound-arm pose", fid);
+        logger::info("[WORN] 0x{:08X} woke up - asking Devious Devices to re-apply the bound-arm pose (life state {})", fid,
+                     static_cast<int>(a->GetLifeState()));
         DispatchPapyrus("RefreshBoundPose", static_cast<std::int32_t>(fid));   // ⛔ one Int - the .psc takes one
     }
     st.wasKo = ko;
@@ -4750,6 +6046,42 @@ constexpr double kOffDeferS    = 1.5;
 constexpr double kStrippedCapS = 120.0;
 constexpr double kKneelCdS     = 30.0;
 
+// ── 1.2.6 / 1.2.6b: the heal's own state, declared here because the removal hold below must see it (the full
+//    story is at ApplyHeal). All of it under g_mtx, all of it session state (cleared in OnRevert).
+enum class HealKind { kSpell, kPotion, kSelf, kGivenPotion };
+// ★ 1.2.6b PARKED HEALS (the review): the after-state exists only once a removal DRAINS (>= kOffDeferS, up to
+// kStrippedCapS for a strip hold), so a potion given the moment a device comes off found nothing to heal and was
+// lost. A heal that finds no after-state but a held removal for her waits here, and is applied - same words, same
+// event - when her last held removal drains (ReleaseParkedHeals). It is dropped, with a log line, when that removal
+// is cancelled by a re-equip, or drains without leaving any after-state. Bounded by the hold itself; no timer.
+struct ParkedHeal {
+    HealKind      kind   = HealKind::kSpell;
+    std::string   healer;
+    std::uint64_t srcKey = 0;
+    std::string   via;
+    double        at     = 0.0;   // ★ build 1.2.9: NowSeconds() when it arrived - the skin marks it already healed then are
+                                  // not healed twice when it is released (MarksHealLocked)
+};
+std::unordered_map<std::uint32_t, std::vector<ParkedHeal>> g_parkedHeal;
+// ★ 1.2.6b DRUNK POTIONS (the review): an NPC drinking a potion is an EQUIP of the AlchemyItem. The equip sink
+// stamps it, so a self-applied Health effect that arrives within kPotionMatchS of it - before or after - is
+// THAT potion even when its active effect is already gone (a vanilla duration-0 potion). actor -> stamp.
+struct PotionStamp { std::uint32_t potion = 0; double at = 0.0; };
+struct SelfHealSeen { std::uint32_t mgef = 0; double at = 0.0; };
+std::unordered_map<std::uint32_t, PotionStamp>  g_potionDrunk;
+std::unordered_map<std::uint32_t, SelfHealSeen> g_selfHealSeen;
+constexpr double kPotionMatchS = 0.5;
+
+bool HasPendingOffLocked(std::uint32_t afid)   // caller holds g_mtx
+{
+    for (const auto& p : g_pendingOff)
+        if (p.afid == afid) return true;
+    return false;
+}
+
+void ReleaseParkedHeals(std::uint32_t afid, bool backOn);   // defined with ApplyHeal; ⛔ takes g_mtx - never call it locked
+void NotePotionDrunk(RE::Actor* a, RE::AlchemyItem* potion);   // the same; ⛔ takes g_mtx
+
 // `emit` = the removal takes the event/narration lane when it drains (decided at the edge, where the
 // claim that says WHO did it is still live). `ours` = the player (hands or menu) was the agent.
 void QueueOff(std::uint32_t afid, std::uint32_t dfid, bool ours, bool emit)
@@ -4775,7 +6107,7 @@ void QueueOff(std::uint32_t afid, std::uint32_t dfid, bool ours, bool emit)
     // ⚠ Only the FILE is brought forward. The wear record, the after-state, the effect state and the removal LINE
     // still wait for DrainPendingOff (1.2.7), so a DD strip or re-fit still changes nothing she is told about.
     // Its mirror is in the equip sink's re-assert branch, so a flicker puts the device back just as fast.
-    PromptState::RequestRefresh("pull");
+    PromptState::RequestRefresh("pull", afid);   // build 1.2.7: only HER entry is rebuilt
 }
 
 // OnSave: a device whose removal is still UNDECIDED is probably off her. Saving its wear record would
@@ -5038,7 +6370,7 @@ void StruggleTick(RE::Actor* a)
     } else if (sendEnd) {
         logger::info("[WORN] STRUGGLE end on 0x{:08X} -> {}", fid, payload);
         SendDeviceChange(a, "VRTE_DDZaZ_Struggle", payload.c_str());
-        if (kneel >= 4 && !a->IsDead() && !a->IsUnconscious() && a->Is3DLoaded() && !PoseBusy(fid)) {
+        if (kneel >= 4 && !a->IsDead() && !IsOutCold(a) && a->Is3DLoaded() && !PoseBusy(fid)) {   // 1.2.8: IsOutCold
             DispatchPapyrus("TiredKneel", static_cast<std::int32_t>(fid), kneel, 0);
             logger::info("[WORN] TIRED KNEEL on 0x{:08X} - at the end of the struggle (phase {})", fid, kneel);
         }
@@ -5048,10 +6380,23 @@ void StruggleTick(RE::Actor* a)
 // An equip of the same device while its removal is still held: DD re-asserting. Nothing is said.
 bool CancelOff(std::uint32_t afid, std::uint32_t dfid)
 {
-    std::scoped_lock lk(g_mtx);
-    for (auto it = g_pendingOff.begin(); it != g_pendingOff.end(); ++it)
-        if (it->afid == afid && it->dfid == dfid) { g_pendingOff.erase(it); return true; }
-    return false;
+    std::size_t dropped = 0;
+    bool        hit     = false;
+    {
+        std::scoped_lock lk(g_mtx);
+        for (auto it = g_pendingOff.begin(); it != g_pendingOff.end(); ++it)
+            if (it->afid == afid && it->dfid == dfid) { g_pendingOff.erase(it); hit = true; break; }
+        // 1.2.6b: the removal a parked heal was waiting for did not happen - nothing will be left behind to heal
+        if (hit && !HasPendingOffLocked(afid)) {
+            if (auto ph = g_parkedHeal.find(afid); ph != g_parkedHeal.end()) {
+                dropped = ph->second.size();
+                g_parkedHeal.erase(ph);
+            }
+        }
+    }
+    if (dropped)
+        logger::info("[HEAL] 0x{:08X}: {} parked heal(s) dropped - the held removal was cancelled by a re-equip", afid, dropped);
+    return hit;
 }
 
 // SKSE task (a BSJobs worker thread, not the main thread), from PollStates (every 3 s): a held
@@ -5073,7 +6418,9 @@ void DrainPendingOff()
     // such a device from being narrated as removed. (The old comment called this the main thread; the
     // 2026-09-14 review found these tasks on BSJobs worker threads. The window is theoretical so far.)
     std::vector<PendingOff> rehold;
+    std::vector<std::uint32_t> backOn;                       // 1.2.6c: actors whose held device turned out to be back on
     bool removed = false;                                    // 1.3.0: a real removal -> refresh the file
+    bool touched = false;                                    // 1.2.7: someone was marked for a rebuild
     std::unordered_map<std::uint32_t, int> kneel;           // actor -> deepest qualifying phase
     for (auto p : due) {
         auto* af = RE::TESForm::LookupByID(p.afid);
@@ -5082,6 +6429,8 @@ void DrainPendingOff()
         auto* w  = df ? df->As<RE::TESObjectARMO>() : nullptr;
         if (!a || !w) {                                   // forms gone: close the record, say nothing
             NoteOff(p.afid, p.dfid, nullptr);
+            PromptState::MarkDirty(p.afid);               // build 1.2.7: her record changed
+            touched = true;
             continue;
         }
         // ⚠ Still off? A re-equip that missed the cancel (a different route, a load) must not
@@ -5090,18 +6439,23 @@ void DrainPendingOff()
         ForEachWorn(a, [&](RE::TESObjectARMO* x) { if (x == w) { worn = true; return false; } return true; });
         if (worn) {
             logger::info("[WORN] held removal of 0x{:08X} on 0x{:08X} dropped - it is back on", p.dfid, p.afid);
+            if (std::find(backOn.begin(), backOn.end(), p.afid) == backOn.end()) backOn.push_back(p.afid);   // 1.2.6c
             continue;
         }
         // ★★ 1.2.8 - off her body, but is it off HER? (see the PendingOff banner)
         if (scene) {
-            if (!p.stripped)
+            if (!p.stripped) {
                 logger::info("[WORN] 0x{:08X} off 0x{:08X} during a scene - held until the scene is over, nothing changed",
                              p.dfid, p.afid);
+                PromptState::MarkDirty(p.afid);           // build 1.2.7: the FIRST time only - a held strip drains every poll
+                touched = true;
+            }
             p.stripped = true; p.at = now; p.holdFrom = now;
             rehold.push_back(p);
             continue;
         }
-        const bool ddDevice = HasKw(w, "zad_Lockable") || HasKw(w, "zad_DeviousPlug");
+        // ★ VRCD's own devices (h70 D1) too: off her body but still in her pack = a strip, not a removal
+        const bool ddDevice = HasKw(w, "zad_Lockable") || HasKw(w, "zad_DeviousPlug") || OwnDeviceOf(w) != nullptr;
         // ⚠ GetItemCount is PlayerCharacter-only in CommonLibVR; every actor has GetInventoryCounts.
         std::int32_t stillHers = 0;
         if (ddDevice) {
@@ -5110,9 +6464,12 @@ void DrainPendingOff()
         }
         if (ddDevice && stillHers > 0) {
             if (now - p.holdFrom < kStrippedCapS) {
-                if (!p.stripped)
+                if (!p.stripped) {
                     logger::info("[WORN] 0x{:08X} off 0x{:08X} but still in her inventory - DD took it off her body, "
                                  "not off her (strip / outfit / re-fit): held, nothing changed", p.dfid, p.afid);
+                    PromptState::MarkDirty(p.afid);       // build 1.2.7: the first time only (see the scene branch)
+                    touched = true;
+                }
                 p.stripped = true; p.at = now;
                 rehold.push_back(p);
                 continue;
@@ -5125,8 +6482,14 @@ void DrainPendingOff()
         Wear wornRec{};
         if (NoteOff(a->GetFormID(), w->GetFormID(), &wornRec)) {
             removed = true;
+            PromptState::MarkDirty(p.afid);               // build 1.2.7: a real removal - her record and after-state changed
+            touched = true;
             StrainTier t = kStrainNone;
-            const int phase = NoteAftermath(a, w, wornRec, &t);
+            AfterOut ao{};                                // build 1.2.9: did it leave an after-state (the skin marks hang off it)
+            const int phase = NoteAftermath(a, w, wornRec, &t, &ao);
+            // ★ build 1.2.9 THE SKIN MARK - here and only here: the REAL removal, after its after-state was decided. Painted
+            // by MarksPoll in this same task, a moment later. Out cold or not (a mark is not narration).
+            MarkOf(a, w, t, phase, ao);
             // ★★ THE TIRED KNEEL (the user, 2026-09-14): "it does the bleedout animation for when device
             // are removed that reached effect 4" - "only those device that are really restraining: Arm
             // binders, Yokes, Leg restraints, Rope binds". Gags and nipple clamps are out ("painful, but
@@ -5182,15 +6545,29 @@ void DrainPendingOff()
         std::scoped_lock lk(g_mtx);
         for (auto& p : rehold) g_pendingOff.push_back(p);
     }
-    if (removed) PromptState::RequestRefresh("removal");
+    // ★ build 1.2.7: who the drain CHANGED is rebuilt - a real removal, a record whose forms are gone, the first sight
+    // of a strip (marked above), and a held removal that turned out to be back on (`backOn`): QueueOff's pull refresh had
+    // written that device "off", and before 1.2.7 the next 3 s poll quietly put it back. A strip still being held drains
+    // again every poll and is NOT re-marked (the review: that rebuilt every stripped NPC every 3 s for nothing).
+    for (const auto afid : backOn) { PromptState::MarkDirty(afid); touched = true; }
+    if (touched) PromptState::RequestRefresh(removed ? "removal" : "held removal", 0);
+    // ★ 1.2.6b/c: a heal that arrived while these removals were held is applied as soon as she has an after-state it
+    // can reach (or kept / dropped - ReleaseParkedHeals). Unlocked - ReleaseParkedHeals takes g_mtx itself.
+    {
+        std::vector<std::uint32_t> seen;
+        for (const auto& p : due)
+            if (std::find(seen.begin(), seen.end(), p.afid) == seen.end()) seen.push_back(p.afid);
+        for (auto afid : seen)
+            ReleaseParkedHeals(afid, std::find(backOn.begin(), backOn.end(), afid) != backOn.end());
+    }
     // One kneel per NPC, however many qualifying devices came off together, and not again inside
     // kKneelCdS (an armbinder then the boots one poll apart is still one collapse).
     for (auto& [afid, phase] : kneel) {
         auto* af = RE::TESForm::LookupByID(afid);
         auto* a  = af ? af->As<RE::Actor>() : nullptr;
         if (!a || afid == 0x14 || a->IsDead() || a->IsDisabled() || !a->Is3DLoaded()) continue;
-        if (a->IsUnconscious()) {                           // D3: nothing is done to an unconscious body
-            logger::info("[WORN] tired kneel on 0x{:08X} skipped - unconscious", afid);
+        if (IsOutCold(a)) {                                 // D3: nothing is done to an unconscious body (1.2.8: IsOutCold)
+            logger::info("[WORN] tired kneel on 0x{:08X} skipped - out cold ({})", afid, OutColdWords(OutColdBits(a)));
             continue;
         }
         {
@@ -5209,6 +6586,10 @@ void DrainPendingOff()
     }
 }
 
+bool InPromptSet(std::uint32_t afid);                       // ★ build 1.2.7 - defined beside ReleaseCount below
+void NoteOwnUnequip(RE::Actor* a, RE::TESObjectARMO* w);   // ★ h70 M3 - defined with the own-lock watcher below
+void PlayerOwnUnequip(RE::Actor* a, RE::TESObjectARMO* w); // ★ review 71 decision 1 - the PLAYER's own locked shackle (same place)
+
 class EquipSink : public RE::BSTEventSink<RE::TESEquipEvent>
 {
 public:
@@ -5220,14 +6601,29 @@ public:
         if (!act) return RE::BSEventNotifyControl::kContinue;
 
         auto* form = RE::TESForm::LookupByID(e->baseObject);
+        // ★ 1.2.6b: an NPC drinking a potion is an equip of the AlchemyItem - stamped for the heal (NotePotionDrunk).
+        if (e->equipped && form && form->GetFormType() == RE::FormType::AlchemyItem)
+            NotePotionDrunk(act, form->As<RE::AlchemyItem>());
         auto* armo = form ? form->As<RE::TESObjectARMO>() : nullptr;
         if (!armo) return RE::BSEventNotifyControl::kContinue;
 
         // Only devices. An NPC changing her boots must not touch this store.
         // ★ WIDENED 2026-08-30: ZaZ and DoM devices now get the wear clock and
         // the equip events too - the incorporation's tracker half.
-        if (!IsCoveredDevice(armo))
+        if (!IsCoveredDevice(armo)) {
+            // ★ build 1.2.7: ...but her CLOTHES decide what an onlooker can see (VisibleOn - the observer view, 0950,
+            // and the player's block). Until 1.2.7 the 3 s poll rebuilt everyone and caught a dress going on over a
+            // collar; the change-driven refresh rebuilds only who is marked, so a clothing change on someone who
+            // wears a tracked device marks her here. Nobody else's clothes matter to the file.
+            // ⚠ (the review) not only the wearers in g_on: the restraint INI matches ANY worn armour (the shipped [gag]
+            // lists the vanilla Execution Hoods), so a hood on someone who is in the file through an after-state or a
+            // release countdown moves her `gag` label and DDSN_Gagged too. Every actor PromptActors would list, and
+            // the player always (her block reads her clothes even before a hidden device has a wear record).
+            const std::uint32_t afid = act->GetFormID();
+            if (afid == 0x14 || InPromptSet(afid))
+                PromptState::RequestRefresh("clothing", afid);   // through the runner thread, never AddTask here
             return RE::BSEventNotifyControl::kContinue;
+        }
 
         // ⚠ THE WORN HALF ONLY. A DD device is a PAIR and both halves can carry
         // the keywords above, so without this the sink fires TWICE for one
@@ -5254,16 +6650,21 @@ public:
                 // 1.3.11: the mirror of QueueOff's refresh. The strip wrote "not on her" within a frame, so the
                 // re-assert (DD's own churn returns in 16-34 ms) must put it back just as fast, or the prompt
                 // would read one device short until the next poll.
-                PromptState::RequestRefresh("re-equip");
+                PromptState::RequestRefresh("re-equip", act->GetFormID());
                 return RE::BSEventNotifyControl::kContinue;
             }
             if (!NoteOn(act->GetFormID(), armo->GetFormID(), WearCredit(act, armo))) {
                 logger::info("[WORN] equip of an already-worn device 0x{:08X} on 0x{:08X} - not a change",
                              armo->GetFormID(), act->GetFormID());
+                // ★ build 1.2.7 (the review): "not a change" for the wear CLOCK, but it may be one for the FILE. A device
+                // a save kept the record of (a strip held at the save, OnSave's RemovalHeld rule) comes back on after
+                // the load with no CancelOff to catch it - the load pass had built her without it. The 3 s poll used to
+                // put it back; now she is marked. One budgeted rebuild per DD re-assert.
+                PromptState::RequestRefresh("re-assert", act->GetFormID());
                 return RE::BSEventNotifyControl::kContinue;
             }
             ForgetStaleClassName(act, armo);                // D9, second pass
-            PromptState::RequestRefresh("equip");            // 1.3.0: the next render sees it
+            PromptState::RequestRefresh("equip", act->GetFormID());   // 1.3.0: the next render sees it
             // ★ 1.3.9 A GAG OR HOOD ON THE NPC WHO IS TALKING CUTS HER LINE (the user, 2026-09-15: "When we give a
             // NPC a gag ball, or anything that goes in the mouth, like a hood, if that current NPC is the one
             // talking, they should get an interupt. Only if they are the currently talking NPC"). Seen that day: the
@@ -5295,6 +6696,8 @@ public:
                     agent = ours || menu;
                 }
             }
+            NoteOwnUnequip(act, armo);                      // ★ h70 M3: a locked VRCD device off a body - a menu take?
+            PlayerOwnUnequip(act, armo);                    // ★ review 71 decision 1: the PLAYER's own locked shackle needs the key too
             QueueOff(act->GetFormID(), armo->GetFormID(), agent, emit);
             return RE::BSEventNotifyControl::kContinue;
         }
@@ -5361,6 +6764,475 @@ public:
     }
 };
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ★★ THE HEAL (build 1.2.6, 2026-10-23). The user: "i want to implement a 'heal' effect for the DD
+// awareness base, so effect can be diminished earlier in case a player use a potion or healing spell on a
+// NPC which just got a device removed and got lot's of pain ... I want to have healing spell and potion help
+// with that recovey, bringing the recovery time down, and changing the message to 'the healing potion/spell
+// make the soreness less' or something, so the NPC is aware they been healed ... No telling how a NPC how to
+// act, just stating fact and physical sensation, as usualy".
+//
+// WHAT COUNTS AS A HEAL: a magic effect that ADDS to Health - archetype Value Modifier or Peak Value Modifier
+// (CACO, on this load order, turns AlchRestoreHealth into a Peak Value Modifier), primary actor value Health,
+// NOT Recover (that is a Fortify - it gives the health back when it ends), NOT Detrimental / Hostile (damage,
+// poison, absorb), NOT a constant effect (an ability or a worn enchantment is not an act of healing) - landing
+// on an NPC who has an after-state running. Food and raw ingredients are NOT heals (a meal is not medicine,
+// and NPCs' own idle eating would quietly erase what a restraint left); a poison is never one.
+//
+// FOUR WAYS IN, each the one that can know its case exactly:
+//   ROUTE A - someone ELSE heals her (a spell, a staff, a scroll): TESMagicEffectApplyEvent carries the
+//             caster, the target and the effect, so nothing has to be looked up. "a healing spell from <caster>".
+//   ROUTE B - she heals HERSELF (she drank a potion / cast her own spell): only the active effect knows
+//             which ITEM it came from, so TESActiveEffectApplyRemoveEvent's unique id is looked up on her
+//             (MagicTarget::VisitEffects - one relocation for SE, AE and VR). Not found at once -> one more look
+//             from an SKSE task (TaskRelay); still not found -> logged, not counted (never a guess).
+//   ROUTE C (1.2.6b, the review) - the backstop for a potion: the equip sink stamps every potion an NPC
+//             drinks (NotePotionDrunk), and a self-applied Health effect within kPotionMatchS of that stamp - in
+//             either order - that the potion actually carries IS that potion, for a vanilla duration-0 potion
+//             whose active effect is gone before route B can read it. B and C share the potion's source key, so
+//             whichever sees it first counts it and the other merges into it: one potion, one heal.
+//   GIFT BY HAND VR (1.2.6b, the review) - a potion the PLAYER presses to her head is not drunk: GbH's
+//             ParsePotionAndApply (BeVR_S_HiggsHook.psc - GiftByHandSN's copy wins on this load order) casts its
+//             own BeVR_RestoreHealth (GiftByHandVR.esp 0x0012C6) with HER as the caster, once per restore-health
+//             effect of the potion (CACO's carry up to three, one Papyrus call apart). Its effect is recognised by
+//             FormID (resolved once, origin-checked; no GiftByHandVR.esp = no rule) and told as "a healing potion
+//             from <player>"; every cast of it within kGbhMergeS is the SAME heal. GiftByHandSN already tells the
+//             ACT ("<player> fed <potion> to <her>." - a SkyrimNet event and a thought), so our event says only
+//             what it did to her body, in the same words ("The healing potion <player> fed <her> has eased ...").
+//
+// ONE HEAL = ONE APPLICATION. A concentration spell keeps re-applying while it is held, and one potion or
+// spell can carry two health effects; everything from the same source that keeps arriving less than
+// kHealStreamS (1.5 s) after the last of it - or kHealStreamFfS (0.5 s) for a fire-and-forget source, kGbhMergeS
+// (2 s) for Gift by Hand's casts - is the SAME heal. ⛔ That is how one cast is recognised, NOT a cooldown: the next
+// potion, the next cast, works in full, every time, with no cap (the user asked for none).
+//
+// WHAT IT DOES: for every after-state tier she has running (not the suit tier - HealWhat), the share
+// `[aftermath] heal` (default 0.5) of what is LEFT of it is taken away: endDay AND startDay move earlier by
+// that much, so the stage words (full -> easing -> fading) jump forward by what was healed, and a healed tier no
+// longer shows its full-strength line. Phase 5's anchored reperfusion segment is never cut (LifeStage). Session
+// state only, like the after-state itself: nothing is added to the co-save (a load clears g_after, OnRevert).
+// ★ 1.2.6b: a heal that lands while her removal is still HELD (the after-state is written only when it drains)
+// is parked and applied when it drains - see ParkedHeal.
+// WHAT SHE IS TOLD: her after-state line opens with the heal as a fact and a sensation (AftermathState); and
+// ONE persistent effect event at the moment of healing (VRTE_DDZaZ_DeviceEffect "heal|..." -> the
+// Controller), not spoken - she is AWARE of it, and how she takes it is the LLM's (a spoken reaction is forced
+// only for a climax, a trip or a shock). visible = 0: an ache easing is felt, not seen, so no witness line;
+// an onlooker's after_visible simply follows the shortened clock.
+// ⛔ D3: an unconscious NPC's after-state is still shortened (bookkeeping), but she is told nothing until she
+// reads it in her own block. Nothing at all for the dead or for the player (the player has no after-state).
+// ⛔ Law 18: names are read BEFORE the lock; g_mtx is held only for the map work. Law 19: no AddTask here -
+// the refresh and the event leave through TaskRelay.
+// ═════════════════════════════════════════════════════════════════════════════
+constexpr double kHealStreamS   = 1.5;   // a concentration source: still the same heal while it keeps arriving
+constexpr double kHealStreamFfS = 0.5;   // a fire-and-forget source / a potion: its several effects in one moment
+constexpr double kGbhMergeS     = 2.0;   // Gift by Hand: one potion's casts, one Papyrus call apart
+
+// actor -> source key -> real second of its last application (route A: the caster's FormID; routes B/C: bit 32 |
+// the item's FormID; Gift by Hand: bit 33 | its spell's FormID). Session state, cleared in OnRevert.
+std::unordered_map<std::uint32_t, std::unordered_map<std::uint64_t, double>> g_healStream;
+
+// Gift by Hand VR's restore-health spell and its effect, resolved once at Install; 0 = not installed (no rule).
+std::uint32_t g_gbhHealSpell = 0;
+std::uint32_t g_gbhHealMgef  = 0;
+
+bool IsHealingEffect(const RE::EffectSetting* m)
+{
+    if (!m) return false;
+    const auto arch = m->GetArchetype();
+    if (arch != RE::EffectArchetypes::ArchetypeID::kValueModifier &&
+        arch != RE::EffectArchetypes::ArchetypeID::kPeakValueModifier) return false;
+    if (m->data.primaryAV != RE::ActorValue::kHealth) return false;
+    using F = RE::EffectSetting::EffectSettingData::Flag;
+    if (m->data.flags.any(F::kRecover, F::kDetrimental, F::kHostile)) return false;
+    if (m->data.castingType == RE::MagicSystem::CastingType::kConstantEffect) return false;
+    return true;
+}
+
+// Does this potion / spell carry this effect?
+bool ItemCarries(const RE::MagicItem* item, std::uint32_t mgefFid)
+{
+    if (!item || !mgefFid) return false;
+    for (const auto* eff : item->effects)
+        if (eff && eff->baseEffect && eff->baseEffect->GetFormID() == mgefFid) return true;
+    return false;
+}
+
+void ResolveGiftByHand()
+{
+    g_gbhHealSpell = 0;
+    g_gbhHealMgef  = 0;
+    auto* f  = LookupFromPlugin(0x0012C6, "GiftByHandVR.esp");
+    auto* sp = f ? f->As<RE::SpellItem>() : nullptr;
+    if (sp) {
+        for (const auto* eff : sp->effects)
+            if (eff && eff->baseEffect && IsHealingEffect(eff->baseEffect)) { g_gbhHealMgef = eff->baseEffect->GetFormID(); break; }
+        if (g_gbhHealMgef) g_gbhHealSpell = sp->GetFormID();
+    }
+    logger::info("[HEAL] Gift by Hand VR's potion-on-the-head heal: {}",
+                 g_gbhHealSpell ? std::format("BeVR_RestoreHealth 0x{:08X} (effect 0x{:08X}) - told as a potion from the player",
+                                              g_gbhHealSpell, g_gbhHealMgef)
+                                : std::string("not installed - no rule"));
+}
+
+// Under g_mtx: is there anything a heal could reach on her now - an after-state, or a held removal about to leave one?
+bool HealCandidateLocked(std::uint32_t afid)
+{
+    return g_after.find(afid) != g_after.end() || HasPendingOffLocked(afid) ||
+           g_marks.find(afid) != g_marks.end();       // ★ build 1.2.9: a heal reaches her skin marks too
+}
+
+// The heal itself. `healer` = the caster's display name (route A) or the player's (Gift by Hand); "" otherwise.
+// `fromPark` = a parked heal being applied now that the removal drained (its same-application window was already
+// taken when it arrived, and it is never parked twice).
+void ApplyHeal(RE::Actor* a, HealKind kind, const std::string& healer, std::uint64_t srcKey, double mergeS,
+               const std::string& via, bool fromPark = false, double parkedAt = 0.0)
+{
+    if (!a || a->GetFormID() == 0x14) return;
+    if (!g_scLoaded) LoadScalesIni();
+    if (!(g_sc.afterHeal > 0.0f)) return;                     // [aftermath] heal = 0: healing changes nothing
+    const std::uint32_t afid = a->GetFormID();
+
+    // ⛔ names first, unlocked (law 18)
+    const char* dn = a->GetDisplayFullName();
+    const std::string her = dn ? dn : "";
+    std::string src;
+    switch (kind) {
+    case HealKind::kSpell:       src = healer.empty() ? std::string("a healing spell") : "a healing spell from " + healer; break;
+    case HealKind::kPotion:      src = "a healing potion"; break;
+    case HealKind::kSelf:        src = her.empty() ? std::string("a healing spell") : her + "'s own healing spell"; break;
+    case HealKind::kGivenPotion: src = healer.empty() ? std::string("a healing potion") : "a healing potion from " + healer; break;
+    }
+
+    const float  now  = GameDaysNow();
+    const double real = NowSeconds();
+    std::vector<std::string> eased;
+    std::string receipt;
+    bool parked = false;
+    int  marksHealed = 0;              // ★ build 1.2.9: the skin marks this heal reached
+    std::string marksReceipt;
+    {
+        std::scoped_lock lk(g_mtx);
+        if (!fromPark) {
+            // the same application still arriving (a held concentration cast, a second health effect of one item)
+            auto& streams = g_healStream[afid];
+            auto  sIt     = streams.find(srcKey);
+            const bool same = sIt != streams.end() && (real - sIt->second) >= 0.0 && (real - sIt->second) < mergeS;
+            streams[srcKey] = real;
+            if (same) return;
+        }
+        auto ia = g_after.find(afid);
+        if (ia != g_after.end()) {
+            for (auto& [tier, r] : ia->second) {
+                const auto t = static_cast<StrainTier>(tier);
+                const char* what = HealWhat(t, r.phase);
+                if (!what) continue;                                     // the suit tier: moisture, not an injury
+                if (now >= r.endDay) continue;                           // over already (erased on its next read)
+                float cut = (r.endDay - now) * g_sc.afterHeal;
+                // the anchored reflow runs its own course: a heal can take the whole deficit, never the reperfusion
+                if (r.phase >= 5 && r.segADay > now) cut = (std::min)(cut, r.endDay - r.segADay);
+                if (!(cut > 0.0f)) continue;
+                const float beforeH = (r.endDay - now) * 24.0f;
+                r.endDay    -= cut;
+                r.startDay  -= cut;
+                r.healShift += cut;
+                ++r.heals;
+                r.healSrc = src;
+                const int stage = LifeStage(r, now);
+                if (r.left > stage) r.left = stage;                      // the decorator countdown follows too
+                eased.emplace_back(what);
+                receipt += std::format(" | tier {} phase {}: {:.2f} h left -> {:.2f} h, stage {}",
+                                       tier, r.phase, beforeH, (r.endDay - now) * 24.0f, stage);
+            }
+        }
+        // ★ build 1.2.9 THE SKIN MARKS: the same share of what is LEFT of each mark's life (its third jumps forward, the
+        // next MarksPoll writes the lower alpha) - also when she has marks and no after-state. A parked heal released now
+        // reaches only the marks made after it arrived; the older ones took it when it arrived (just below).
+        marksReceipt = MarksHealLocked(afid, now, g_sc.afterHeal, fromPark, parkedAt, marksHealed);
+        // ★ 1.2.6b/c: NOTHING was eased - no after-state yet, or only what healing does not reach (the suit's
+        // dampness, a phase-5 deficit already used up, a tier run out but not yet erased) - while a removal of hers is
+        // still HELD: wait for the after-state that removal will leave (ReleaseParkedHeals). ⚠ Cannot count twice: this
+        // application's stream slot was taken above, so its repeats merge here, and a released heal (fromPark) skips
+        // the stream and is never parked again.
+        if (eased.empty() && !fromPark && HasPendingOffLocked(afid)) {
+            g_parkedHeal[afid].push_back(ParkedHeal{ kind, healer, srcKey, via, real });
+            parked = true;
+        }
+    }
+    if (marksHealed > 0)
+        logger::info("[MARKS] 0x{:08X} '{}' healed by {} ({}): {} mark(s){}", afid, her, src, via, marksHealed, marksReceipt);
+    if (parked) {
+        logger::info("[HEAL] 0x{:08X} '{}' - {} ({}) arrived while her removal is still held: parked, applied when it drains",
+                     afid, her, src, via);
+        return;
+    }
+    if (eased.empty()) {
+        logger::info("[HEAL] 0x{:08X} '{}' - {} ({}) reached her, but no after-state of hers is one healing eases "
+                     "(only the suit's dampness, or the phase-5 reflow, is left)", afid, her, src, via);
+        return;
+    }
+    // de-duplicate ("the soreness in the jaw" twice, for a ring gag and a ball gag)
+    std::vector<std::string> uniq;
+    for (auto& w : eased)
+        if (std::find(uniq.begin(), uniq.end(), w) == uniq.end()) uniq.push_back(w);
+    const std::string easedTxt = JoinAnd(uniq);
+    logger::info("[HEAL] 0x{:08X} '{}' healed by {} ({}){}", afid, her, src, via, receipt);
+    PromptState::RequestRefresh("heal", afid);
+
+    // ONE event at the moment of healing, through the relay (not from inside the engine's sink)
+    std::string who = healer.empty() ? std::string("-") : healer;
+    for (auto& ch : who) if (ch == '|') ch = '/';                     // the payload's separator
+    const char* kindWord = kind == HealKind::kSpell        ? "spell"
+                         : kind == HealKind::kPotion       ? "potion"
+                         : kind == HealKind::kGivenPotion  ? "given"
+                                                           : "self";
+    std::string payload = std::string("heal|") + kindWord + "|0|" + who + "|" + easedTxt;
+    TaskRelay::Add([afid, payload]() {
+        auto* f  = RE::TESForm::LookupByID(afid);
+        auto* a2 = f ? f->As<RE::Actor>() : nullptr;
+        if (!a2 || a2->IsDead() || a2->IsDisabled()) return;
+        if (IsOutCold(a2)) {                                          // D3 (1.2.8: IsOutCold)
+            logger::info("[HEAL] 0x{:08X} is unconscious - the heal is in her after-state, no event", afid);
+            return;
+        }
+        if (SceneMutes(a2, "heal")) return;                           // D5: the scene owns the moment
+        auto* srcEv = SKSE::GetModCallbackEventSource();
+        if (!srcEv) return;
+        SKSE::ModCallbackEvent ev{};
+        ev.eventName = "VRTE_DDZaZ_DeviceEffect";
+        ev.strArg    = payload.c_str();
+        ev.numArg    = 0.0f;
+        ev.sender    = a2;
+        srcEv->SendEvent(&ev);
+        logger::info("[WORN] fx 0x{:08X} {}", afid, payload);
+    });
+}
+
+// Under g_mtx: does she carry an after-state a heal can actually shorten right now (the same tests ApplyHeal makes)?
+bool HealableLocked(std::uint32_t afid, float now)
+{
+    auto ia = g_after.find(afid);
+    if (ia == g_after.end()) return false;
+    for (const auto& [tier, r] : ia->second) {
+        if (!HealWhat(static_cast<StrainTier>(tier), r.phase) || now >= r.endDay) continue;
+        if (r.phase >= 5 && r.segADay > now && !(r.endDay > r.segADay)) continue;   // only the reflow is left
+        return true;
+    }
+    return false;
+}
+
+// ★ 1.2.6b/c: a drain just ran for her (DrainPendingOff). The heals parked meanwhile are applied AS SOON AS she has an
+// after-state they can reach - even while another device of hers is still held (a strip in a scene can hold one for
+// minutes, and the first after-state must not run unhealed meanwhile); kept while she has none and a removal is still
+// held; dropped when nothing is held any more and nothing was left behind. `backOn` = this drain found a held device
+// back on her (that removal never happened). ⛔ Takes g_mtx: never call it locked.
+void ReleaseParkedHeals(std::uint32_t afid, bool backOn)
+{
+    std::vector<ParkedHeal> todo;
+    bool healable = false;
+    {
+        std::scoped_lock lk(g_mtx);
+        auto ph = g_parkedHeal.find(afid);
+        if (ph == g_parkedHeal.end()) return;
+        healable = HealableLocked(afid, GameDaysNow());
+        if (!healable && HasPendingOffLocked(afid)) return;     // nothing to reach yet, and another removal is still held
+        todo = std::move(ph->second);
+        g_parkedHeal.erase(ph);
+    }
+    if (todo.empty()) return;
+    auto* f = RE::TESForm::LookupByID(afid);
+    auto* a = f ? f->As<RE::Actor>() : nullptr;
+    if (!a || a->IsDead()) {
+        logger::info("[HEAL] 0x{:08X}: {} parked heal(s) dropped - she is gone or dead", afid, todo.size());
+        return;
+    }
+    if (!healable) {
+        logger::info("[HEAL] 0x{:08X}: {} parked heal(s) dropped - {}", afid, todo.size(),
+                     backOn ? "the held device went back on her, so that removal never happened"
+                            : "the removal left no after-state a heal can reach");
+        return;
+    }
+    for (const auto& h : todo)
+        ApplyHeal(a, h.kind, h.healer, h.srcKey, 0.0, h.via + ", parked until the removal drained", /*fromPark=*/true, h.at);
+}
+
+// ★ 1.2.6b ROUTE C, equip side: an NPC drank a potion (the equip sink, any thread - takes g_mtx itself).
+void NotePotionDrunk(RE::Actor* a, RE::AlchemyItem* potion)
+{
+    if (!a || !potion || a == RE::PlayerCharacter::GetSingleton()) return;
+    using AF = RE::AlchemyItem::AlchemyFlag;
+    if (potion->data.flags.any(AF::kFoodItem, AF::kPoison)) return;    // food is not a heal; a poison never is
+    const std::uint32_t afid = a->GetFormID();
+    const double real = NowSeconds();
+    std::uint32_t seenMgef = 0;
+    {
+        std::scoped_lock lk(g_mtx);
+        if (!HealCandidateLocked(afid)) return;                       // nothing on her a heal could reach - nothing kept
+        g_potionDrunk[afid] = PotionStamp{ potion->GetFormID(), real };
+        if (auto s = g_selfHealSeen.find(afid); s != g_selfHealSeen.end()) {
+            if ((real - s->second.at) >= 0.0 && (real - s->second.at) < kPotionMatchS) seenMgef = s->second.mgef;
+            g_selfHealSeen.erase(s);
+        }
+    }
+    // the effect landed first and the equip came after it: matched now
+    if (seenMgef && ItemCarries(potion, seenMgef))
+        ApplyHeal(a, HealKind::kPotion, std::string(), (std::uint64_t{ 1 } << 32) | potion->GetFormID(), kHealStreamFfS,
+                  "a potion she drank, matched by its equip");
+}
+
+// What route B needs from one active effect, copied out while the engine's visit holds it.
+struct HealProbe {
+    bool                 found = false;
+    RE::EffectSetting*   base  = nullptr;
+    RE::MagicItem*       item  = nullptr;
+    float                mag   = 0.0f;
+    std::uint32_t        casterFid = 0;
+};
+
+class HealProbeVisitor : public RE::MagicTarget::ForEachActiveEffectVisitor
+{
+public:
+    explicit HealProbeVisitor(std::uint16_t id) : id_(id) {}
+    RE::BSContainer::ForEachResult Accept(RE::ActiveEffect* ae) override
+    {
+        if (ae && !out.found && ae->usUniqueID == id_) {
+            out.found = true;
+            out.base  = ae->GetBaseObject();
+            out.item  = ae->spell;
+            out.mag   = ae->effect ? ae->effect->effectItem.magnitude : 0.0f;
+            if (auto c = ae->GetCasterActor()) out.casterFid = c->GetFormID();
+        }
+        // ⚠ always CONTINUE: CommonLib's own GetNthEffect reads kStop/kContinue the other way round, and the
+        // list is short - visiting all of it costs nothing and depends on no reading of the enum.
+        return RE::BSContainer::ForEachResult::kContinue;
+    }
+    HealProbe out;
+
+private:
+    std::uint16_t id_;
+};
+
+// ROUTE B. `caster` is the event's (may be null); `retry` = this is the one look from an SKSE task.
+void SelfHealProbe(RE::Actor* a, RE::TESObjectREFR* caster, std::uint16_t id, bool retry)
+{
+    if (!a || a == RE::PlayerCharacter::GetSingleton()) return;
+    if (caster && caster != a) return;                                // someone else's - route A owns it
+    const std::uint32_t afid = a->GetFormID();
+    {
+        std::scoped_lock lk(g_mtx);
+        if (!HealCandidateLocked(afid)) return;                       // nothing to heal: the cheap reject
+    }
+    if (a->IsDead() || !a->AsMagicTarget()) return;
+    HealProbeVisitor v(id);
+    a->AsMagicTarget()->VisitEffects(v);
+    const HealProbe& p = v.out;
+    if (!p.found) {
+        if (!retry) {
+            TaskRelay::Add([afid, id]() {
+                auto* f  = RE::TESForm::LookupByID(afid);
+                auto* a2 = f ? f->As<RE::Actor>() : nullptr;
+                if (a2) SelfHealProbe(a2, nullptr, id, true);
+            });
+        } else {
+            logger::info("[HEAL] 0x{:08X} self-applied effect #{} was gone before it could be read - not counted here "
+                         "(a potion is still matched by its equip, route C)", afid, id);
+        }
+        return;
+    }
+    if (!IsHealingEffect(p.base) || !(p.mag > 0.0f) || !p.item) return;
+    if (p.casterFid != 0 && p.casterFid != afid) return;              // another caster after all - route A's
+    if (g_gbhHealSpell && p.item->GetFormID() == g_gbhHealSpell) return;   // Gift by Hand's - told by route A's rule
+    HealKind kind = HealKind::kSelf;
+    const char* via = "her own spell";
+    switch (p.item->GetFormType()) {
+    case RE::FormType::AlchemyItem: {
+        auto* alch = p.item->As<RE::AlchemyItem>();
+        if (!alch) return;
+        using AF = RE::AlchemyItem::AlchemyFlag;
+        if (alch->data.flags.any(AF::kPoison)) return;
+        if (alch->data.flags.any(AF::kFoodItem)) {
+            logger::info("[HEAL] 0x{:08X} ate 0x{:08X} - food restores a little health, but a meal is not a heal for "
+                         "what a restraint left", afid, p.item->GetFormID());
+            return;
+        }
+        kind = HealKind::kPotion;
+        via  = "a potion she drank";
+        break;
+    }
+    case RE::FormType::Ingredient:
+        logger::info("[HEAL] 0x{:08X} ate a raw ingredient (0x{:08X}) - not a heal", afid, p.item->GetFormID());
+        return;
+    case RE::FormType::Spell:
+    case RE::FormType::Scroll:
+    case RE::FormType::Enchantment:
+        break;                                                        // her own healing magic
+    default:
+        return;
+    }
+    const double mergeS = (p.base->data.castingType == RE::MagicSystem::CastingType::kConcentration)
+                              ? kHealStreamS : kHealStreamFfS;
+    ApplyHeal(a, kind, std::string(), (std::uint64_t{ 1 } << 32) | p.item->GetFormID(), mergeS, via);
+}
+
+// ROUTE A - the magic of someone else; also Gift by Hand's potion and route C's effect side (both self-applied).
+class HealApplySink : public RE::BSTEventSink<RE::TESMagicEffectApplyEvent>
+{
+public:
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESMagicEffectApplyEvent* e,
+                                          RE::BSTEventSource<RE::TESMagicEffectApplyEvent>*) override
+    {
+        // ⚠ Every effect on every actor passes here: the cheapest tests first, the map under the lock last.
+        if (!e || !e->target) return RE::BSEventNotifyControl::kContinue;
+        auto* a = e->target->As<RE::Actor>();
+        if (!a || a == RE::PlayerCharacter::GetSingleton()) return RE::BSEventNotifyControl::kContinue;
+        RE::TESObjectREFR* casterRef = e->caster.get();
+        const bool self = !casterRef || casterRef == e->target.get();
+        auto* c = self ? nullptr : casterRef->As<RE::Actor>();
+        if (!self && !c) return RE::BSEventNotifyControl::kContinue;      // a trap, a shrine, a hazard heals nobody here
+        const std::uint32_t afid = a->GetFormID();
+        {
+            std::scoped_lock lk(g_mtx);
+            if (!HealCandidateLocked(afid)) return RE::BSEventNotifyControl::kContinue;
+        }
+        auto* m = RE::TESForm::LookupByID<RE::EffectSetting>(e->magicEffect);
+        if (!IsHealingEffect(m) || a->IsDead()) return RE::BSEventNotifyControl::kContinue;
+        const double mergeS = (m->data.castingType == RE::MagicSystem::CastingType::kConcentration)
+                                  ? kHealStreamS : kHealStreamFfS;
+        if (!self) {
+            const char* cn = c->GetDisplayFullName();
+            ApplyHeal(a, HealKind::kSpell, cn ? std::string(cn) : std::string(), c->GetFormID(), mergeS, "a spell");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        // ── self-applied ──
+        // Gift by Hand VR: the potion the player pressed to her head (one cast per restore-health effect)
+        if (g_gbhHealMgef && m->GetFormID() == g_gbhHealMgef) {
+            auto* pc = RE::PlayerCharacter::GetSingleton();
+            const char* pn = pc ? pc->GetDisplayFullName() : nullptr;
+            ApplyHeal(a, HealKind::kGivenPotion, pn ? std::string(pn) : std::string(),
+                      (std::uint64_t{ 1 } << 33) | g_gbhHealSpell, kGbhMergeS, "a potion the player pressed to her head (Gift by Hand)");
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        // ROUTE C, effect side: a potion she drank a moment ago that carries this effect is THAT potion
+        std::uint32_t potionFid = 0;
+        {
+            std::scoped_lock lk(g_mtx);
+            const double real = NowSeconds();
+            auto s = g_potionDrunk.find(afid);
+            if (s != g_potionDrunk.end() && (real - s->second.at) >= 0.0 && (real - s->second.at) < kPotionMatchS)
+                potionFid = s->second.potion;
+            else
+                g_selfHealSeen[afid] = SelfHealSeen{ m->GetFormID(), real };   // the equip may still follow
+        }
+        if (potionFid) {
+            auto* pf  = RE::TESForm::LookupByID(potionFid);
+            auto* pot = pf ? pf->As<RE::AlchemyItem>() : nullptr;
+            if (pot && ItemCarries(pot, m->GetFormID()))
+                ApplyHeal(a, HealKind::kPotion, std::string(), (std::uint64_t{ 1 } << 32) | potionFid, kHealStreamFfS,
+                          "a potion she drank, matched by its equip");
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+};
+
 class EffectSink : public RE::BSTEventSink<RE::TESActiveEffectApplyRemoveEvent>
 {
 public:
@@ -5374,6 +7246,9 @@ public:
         if (!e || !e->target) return RE::BSEventNotifyControl::kContinue;
         auto* act = e->target->As<RE::Actor>();
         if (!act) return RE::BSEventNotifyControl::kContinue;
+        // ★ 1.2.6 ROUTE B of the heal - BEFORE the wear filter: the NPC an after-state belongs to has often just
+        // had her last device taken off, and then she is in g_after but no longer in g_on.
+        if (e->isApplied) SelfHealProbe(act, e->caster.get(), e->activeEffectUniqueID, false);
         {
             std::scoped_lock lk(g_mtx);
             if (g_on.find(act->GetFormID()) == g_on.end())
@@ -5389,11 +7264,13 @@ public:
 
 EquipSink  g_equipSink;
 EffectSink g_effectSink;
+HealApplySink g_healSink;   // 1.2.6
 bool       g_armed = false;
 
 } // namespace
 
 void ArmOrgasmSink();   // 1.3.5, defined with the sink beside NoteClimax
+void ArmOwnLockWatch(); // ★ h70 M3, defined after RemovalCheck
 
 void Install()
 {
@@ -5406,6 +7283,9 @@ void Install()
     if (!g_scLoaded) LoadScalesIni();
     // Job B (2026-09-13): resolve the keyword-less device records BEFORE any sink can ask about them.
     if (g_keywordless.empty()) ResolveKeywordless();
+    if (g_own.empty()) ResolveOwnDevices();                    // ★ VRCD's own devices (2026-09-26)
+    ResolveGiftByHand();                                       // 1.2.6b: Gift by Hand VR's potion-on-the-head heal
+    MarksInstallLog();                                         // 1.2.9: the skin marks - RaceMenu, Collygon, DDAB's bands
     auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
     if (!holder) {
         logger::warn("[WORN] no event source holder - the wear clock is INERT.");
@@ -5413,6 +7293,7 @@ void Install()
     }
     holder->AddEventSink<RE::TESEquipEvent>(&g_equipSink);
     holder->AddEventSink<RE::TESActiveEffectApplyRemoveEvent>(&g_effectSink);
+    holder->AddEventSink<RE::TESMagicEffectApplyEvent>(&g_healSink);   // 1.2.6: the heal, route A
     holder->AddEventSink<RE::TESSpellCastEvent>(&g_castSink);
     // The ContainerMenu open/close edges, for the flatrim player-agent claim.
     // UI exists well before kDataLoaded; if it somehow does not, the claim
@@ -5425,9 +7306,11 @@ void Install()
                      "after-close window.");
     ArmLocationKeywords();
     ArmOrgasmSink();
+    ArmOwnLockWatch();
     g_armed = true;
     logger::info("[WORN] armed: TESEquipEvent (wear clock) + "
-                 "TESActiveEffectApplyRemoveEvent (vibration / shock edges) + "
+                 "TESActiveEffectApplyRemoveEvent (vibration / shock edges, the self-heal) + "
+                 "TESMagicEffectApplyEvent (a heal from someone else) + "
                  "TESSpellCastEvent (the magicka-reactive trigger) + "
                  "MenuOpenCloseEvent (the menu-agent claim) + "
                  "DeviceActorOrgasm (DD's orgasm signal, the climax pose).");
@@ -5499,11 +7382,11 @@ const char* AftermathFading(StrainTier t)
 // ★ 1.3.0: the state FILE reads a residual's stage from its elapsed LIFE - the first third full, the
 // second easing, the last fading - and never touches the prompt countdown (which stays the
 // decorators' clock for any prompt that still calls them).
+// ★ 1.2.6: the same rule as before, now shared with the heal (LifeStage, beside Residual) - a healed life is
+// shifted earlier, so the stage jumps forward by exactly what was healed.
 int FileStageOf(const Residual& r, float day)
 {
-    const float span = r.endDay - r.startDay;
-    const float frac = span > 0.0f ? (day - r.startDay) / span : 1.0f;
-    return frac < (1.0f / 3.0f) ? 3 : (frac < (2.0f / 3.0f) ? 2 : 1);
+    return LifeStage(r, day);
 }
 
 std::string AftermathState(RE::Actor* a, bool advance)
@@ -5512,6 +7395,9 @@ std::string AftermathState(RE::Actor* a, bool advance)
     const float  day  = GameDaysNow();
     const double real = NowSeconds();
     std::string out;
+    // ★ 1.2.6: the heals, grouped by their source in the order met - "A healing potion has eased the ache in the
+    // shoulders and arms and the soreness in the jaw." - said ONCE, ahead of the tier lines it explains.
+    std::vector<std::pair<std::string, std::vector<std::string>>> healed;
     std::scoped_lock lk(g_mtx);
     auto ia = g_after.find(a->GetFormID());
     if (ia == g_after.end()) return {};
@@ -5527,7 +7413,13 @@ std::string AftermathState(RE::Actor* a, bool advance)
                 --r.left;                                                    // one step per prompt
                 r.shownAt = real;
             }
-            if (r.left <= 0) { it = ia->second.erase(it); continue; }
+            if (r.left <= 0) {
+                it = ia->second.erase(it);
+                // ★ build 1.2.7: the DECORATOR'S countdown ended a residual the state file may still be showing. The
+                // old 3 s poll dropped it from the file within 3 s; now she is marked. (A leaf lock - safe under g_mtx.)
+                PromptState::RequestRefresh("after-state", a->GetFormID());
+                continue;
+            }
             stage = r.left;
         } else {
             stage = FileStageOf(r, day);
@@ -5544,10 +7436,27 @@ std::string AftermathState(RE::Actor* a, bool advance)
         if (!line.empty()) {
             if (!out.empty()) out += " ";
             out += line;
+            // 1.2.6: only a tier that is still told can carry its heal
+            if (r.heals > 0 && !r.healSrc.empty()) {
+                if (const char* hw = HealWhat(t, r.phase)) {   // 1.2.6b: phase 5 names the deficit it shortened
+                    auto g = std::find_if(healed.begin(), healed.end(),
+                                          [&](const auto& p) { return p.first == r.healSrc; });
+                    if (g == healed.end()) { healed.push_back({ r.healSrc, {} }); g = healed.end() - 1; }
+                    if (std::find(g->second.begin(), g->second.end(), hw) == g->second.end()) g->second.emplace_back(hw);
+                }
+            }
         }
         ++it;
     }
     if (ia->second.empty()) g_after.erase(ia);
+    if (!healed.empty() && !out.empty()) {
+        std::string heals;
+        for (const auto& [srcTxt, whats] : healed) {
+            if (!heals.empty()) heals += " ";
+            heals += CapFirst(srcTxt.c_str()) + " has eased " + JoinAnd(whats) + ".";
+        }
+        out = heals + " " + out;
+    }
     return out;
 }
 
@@ -5583,9 +7492,11 @@ namespace
     // registry name first, then the named half of the first device of that category she wears - here
     // through NameForDevice (pushed name -> pair table -> class push) - then the category noun. "" only
     // when she is genuinely free in that category, exactly as the decorators promise the prompts.
+    // ⚠ build 1.2.7: the caller (PromptEntry, the only one) asks only for a category it has JUST found restrained
+    // (`on[c]`), so the IsRestrained re-check that stood here walked her armour a second time for nothing.
     std::string RestraintLabel(RE::Actor* a, int cat)
     {
-        if (!a || cat < 0 || cat > 5 || !DeviceEquip::IsRestrained(a, cat)) return {};
+        if (!a || cat < 0 || cat > 5) return {};
         std::string nm = DeviceEquip::RestraintName(a, cat);
         if (!nm.empty()) return nm;
         static const char* const kPrefix[6][8] = {
@@ -5637,6 +7548,21 @@ namespace
     }
 }
 
+namespace
+{
+    // ★ build 1.2.7: is she one of the actors the state file lists (PromptActors' three sets)? For the equip sink's
+    // clothing branch - takes g_mtx, so never call it with g_mtx held.
+    bool InPromptSet(std::uint32_t afid)
+    {
+        std::scoped_lock lk(g_mtx);
+        if (g_on.find(afid) != g_on.end() || g_after.find(afid) != g_after.end()) return true;
+        if (auto r = g_release.find(afid); r != g_release.end())
+            for (int c = 0; c < 6; ++c)
+                if (r->second.was[c] || r->second.at[c] > 0.0) return true;
+        return false;
+    }
+}
+
 // ★ 1.3.1 - VRTouchEvents' refused-pull line ("Telord pulled at The Gag on Carmella, but The Gag
 // stayed on") names the CLASS because PPB carries the class as the piece name when the held half is
 // nameless. VRTE asked for the name we know (VRTE_to_DDSN_Request_2026-09-14_WornDeviceName_Native).
@@ -5673,22 +7599,196 @@ std::vector<std::uint32_t> PromptActors()
 }
 
 // Main thread. Everything here is what the decorators would have returned for her right now.
+// ★★ THE STATE FACTIONS (the user, 2026-09-16) - how what we know reaches a SkyrimNet
+// ELIGIBILITY RULE at all. This is the substrate every device ACTION is gated on.
+//
+// ⛔ THE TWO ROADS THAT ARE CLOSED. Both were measured; neither is a matter of taste.
+//   1. A PAPYRUS decorator in an eligibility rule FAILS CLOSED on a warmup cache miss. The engine
+//      re-checks every ~8-10 s through CallDecoratorDirect and polls faster than the Papyrus
+//      warmup refills - our own vrtedd_gag_name missed 59 times and the action was simply
+//      invisible, with nothing logged to say why.
+//   2. A NATIVE C++ decorator (SkyrimNet's exported PublicRegisterDecorator) is REUSED per NPC
+//      for ~30 s, undocumented. VRTouchEvents VR-tested that road and abandoned it: their choke
+//      block never reached the LLM and their wake block rendered 2m45s late, twice, from a single
+//      call. See VRTouchEvents-plugin/src/SkyrimNetReplies.h, written expressly to stop the
+//      re-walk. ⚠ Do not "optimise" this file into a decorator - that IS the failed design.
+//
+// ★ WHAT WORKS, and the general rule behind it: SkyrimNet's BUILT-IN decorators read the actor AT
+// RENDER TIME. is_in_faction and get_faction_rank are built-ins. So the job is not to ANSWER a
+// question on demand - every answer we supply sits behind a cache we do not control - it is to
+// PROJECT what we know onto something the engine already re-reads live. A faction is that thing.
+// It is the same conclusion VRTouchEvents reached for its choke state, and it is why our own gag
+// block (worn_has_keyword, also a built-in) has never been late.
+//
+// ⚠ MEMBERSHIP, NOT RANK, and deliberately: states COMBINE. She can be gagged AND blind AND
+// bound at once, and one integer rank cannot carry a combination. One faction per state.
+//
+// ⚠ These live in the BASE's ESP, not the AddOn's. Publishing state is knowledge, it keeps the
+// Base useful standalone, and anyone writing their own action layer on top of the Base gets them
+// for free. The RULES about which action is blocked when live in the AddOn's YAMLs.
+namespace
+{
+    constexpr const char* kOurEsp = "DD SN Database.esp";
+
+    // ESL-local ids in DD SN Database.esp. 0x800 = the quest, 0x801 = DDSN_ClimaxPoseFaction.
+    // ⚠ APPEND ONLY - these are a contract with the AddOn's action YAMLs.
+    constexpr std::uint32_t kFacGagged     = 0x802;
+    constexpr std::uint32_t kFacBlind      = 0x803;
+    constexpr std::uint32_t kFacBoundHands = 0x804;
+    constexpr std::uint32_t kFacBoundFeet  = 0x805;
+    constexpr std::uint32_t kFacDeaf       = 0x806;
+    constexpr std::uint32_t kFacWearing    = 0x807;
+    constexpr std::uint32_t kFacCarrying   = 0x808;
+
+    RE::TESFaction* OurFaction(std::uint32_t local)
+    {
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        return dh ? dh->LookupForm<RE::TESFaction>(local, kOurEsp) : nullptr;
+    }
+
+    // Write only on a CHANGE. A faction write is cheap but not free, and this runs per tracked
+    // actor on the 3 s poll; an unconditional write would churn the actor's extra-data list.
+    void SetMember(RE::Actor* a, std::uint32_t local, bool want)
+    {
+        auto* f = OurFaction(local);
+        if (!a || !f) return;
+        if (a->IsInFaction(f) == want) return;
+        if (want) a->AddToFaction(f, 0);
+        else      a->RemoveFromFaction(f);
+    }
+
+    // ★★ build 1.2.8 (2026-10-31) - A DEVICE IN HER PACK. The user's first `ddabf` run: a Black Leather Blindfold added to
+    // her inventory never put her in DDSN_Carrying, even though the self-check rebuilt her every 3 s. A DD INVENTORY half
+    // carries `zad_InventoryDevice` and none of IsCoveredDevice's keywords (031C6F: MagicDisallowEnchanting, VendorNoSale,
+    // SexLab 02F16E, zad_InventoryDevice - no zad_Lockable, no zad_Devious*), so no DD device in a pack had ever counted -
+    // since the faction arrived (09-16). ⚠ ONLY the carried question: IsCoveredDevice itself is the equip sink's,
+    // the worn report's and the gate's, where an inventory half must stay out.
+    bool IsCarriedDevice(RE::TESObjectARMO* w)
+    {
+        return w && (IsCoveredDevice(w) || HasKw(w, "zad_InventoryDevice"));
+    }
+
+    // ★★ SPARE DEVICES = covered devices in the inventory that are NOT worn.
+    //
+    // ⛔ THE TRAP THIS EXISTS TO AVOID (verified in DD's own source, 2026-09-16): a device she is
+    // WEARING is still in her inventory. DD's LockDevice EQUIPS the inventory half
+    // (zadLibs.psc:399 EquipItemEx(deviceInventory)) and UnlockDevice removes only the RENDERED
+    // half (:438 RemoveItem(rdevice)). So a plain inventory test - SkyrimNet's has_item, or any
+    // count - answers TRUE for a bound prisoner, and she would read as somebody carrying gear to
+    // put on other people. That inverts the whole fiction.
+    //
+    // ★ The discriminator needs no pair table: DD equips the inventory half while worn and
+    // unequips it at the unlock (:417-419), so IsWorn() separates the two states exactly.
+    // This is also what stops an NPC handing over what is currently locked on her - the user's
+    // rule, enforced at the eligibility layer rather than trusted to the model.
+    // ★★ build 1.2.9b (the user's 11-01 ddabf run, §4 FAILED: Sofia read as CARRYING with only WORN devices) - THE 1.2.8
+    // REGRESSION. The IsWorn() test above is wrong on NPCs: DD's own UnlockDevice says "NPCs often don't have their worn gear
+    // actually marked as equipped" (zadLibs.psc), so a worn device's inventory half sits in her pack UNFLAGGED - and since 1.2.8
+    // an inventory half counts at all (IsCarriedDevice). So the inventory half of every device she WEARS is excluded by the
+    // shipped pair table (PairedInventory, VRTE_DDZaZ_Pairs.ini - rendered -> inventory), as many copies as she wears of it;
+    // VRCD's own worn halves exclude their carried half the same way; IsWorn() stays as a second exclusion. `what` = the item
+    // that counted (the log names it when Carrying turns on, so a false positive is visible).
+    // ⛔ PairedInventory takes g_mtx - never call this with the lock held (SyncStateFactions does not).
+    bool HasSpareDevice(RE::Actor* a, std::string* what = nullptr)
+    {
+        if (!a) return false;
+        std::vector<RE::TESObjectARMO*> wornR;                 // her worn devices, each once (a multi-slot device shows per slot)
+        ForEachWorn(a, [&](RE::TESObjectARMO* w) {
+            if (std::find(wornR.begin(), wornR.end(), w) == wornR.end()) wornR.push_back(w);
+            return true;
+        });
+        std::vector<RE::TESObjectARMO*> wornInv;               // their inventory halves - one entry per worn device
+        for (auto* w : wornR) {
+            if (auto* invHalf = PairedInventory(w)) { wornInv.push_back(invHalf); continue; }
+            if (auto oc = g_ownWornToCarried.find(w->GetFormID()); oc != g_ownWornToCarried.end())   // read-only after load
+                if (auto* c = RE::TESForm::LookupByID<RE::TESObjectARMO>(oc->second)) wornInv.push_back(c);
+        }
+        auto inv = a->GetInventory([](RE::TESBoundObject& o) { return o.IsArmor(); });
+        for (auto& [obj, d] : inv) {
+            if (d.first <= 0) continue;
+            auto* armo = obj ? obj->As<RE::TESObjectARMO>() : nullptr;
+            if (!armo || !IsCarriedDevice(armo)) continue;   // ★ 1.2.8: a DD inventory half counts (see IsCarriedDevice)
+            if (d.second && d.second->IsWorn()) continue;   // locked on her, not a spare (when DD did flag it)
+            const auto mine = std::count(wornInv.begin(), wornInv.end(), armo);   // 1.2.9b: the halves of what she wears
+            if (d.first <= static_cast<std::int32_t>(mine)) continue;
+            if (what) {
+                const char* n = armo->GetName();
+                *what = std::format("'{}' 0x{:08X} x{}{}", (n && n[0]) ? n : "?", armo->GetFormID(), d.first,
+                                    mine ? std::format(" ({} of them her worn device's own inventory half)", mine) : std::string());
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void SyncStateFactions(RE::Actor* a, const bool on[6], bool wearing)
+    {
+        if (!a) return;
+        // ⚠ Category 4 is "all" - cannot act at all - so it implies BOTH limbs. A yoke or an
+        // armbinder must read as bound hands even though it is not category 2.
+        SetMember(a, kFacGagged,     on[0]);
+        SetMember(a, kFacBlind,      on[1]);
+        SetMember(a, kFacBoundHands, on[2] || on[4]);
+        SetMember(a, kFacBoundFeet,  on[3] || on[4]);
+        SetMember(a, kFacDeaf,       on[5]);
+        SetMember(a, kFacWearing,    wearing);
+        // ★ 1.2.9b: Carrying turning ON is logged with the item that counted (a false positive must be visible)
+        std::string spare;
+        const bool carrying = HasSpareDevice(a, &spare);
+        if (carrying) {
+            if (auto* fc = OurFaction(kFacCarrying); fc && !a->IsInFaction(fc)) {
+                const char* dn = a->GetDisplayFullName();
+                logger::info("[WORN] 0x{:08X} '{}' now counts as CARRYING a spare device: {} (not one of the devices she wears)",
+                             a->GetFormID(), dn ? dn : "", spare);
+            }
+        }
+        SetMember(a, kFacCarrying,   carrying);
+    }
+}
+
+void ClearStateFactions(RE::Actor* a)
+{
+    if (!a) return;
+    for (auto f : { kFacGagged, kFacBlind, kFacBoundHands, kFacBoundFeet,
+                    kFacDeaf, kFacWearing, kFacCarrying })
+        SetMember(a, f, false);
+}
+
 bool PromptEntry(RE::Actor* a, PromptFields& out)
 {
     if (!a || a->GetFormID() == 0x14) return false;
     const std::uint32_t afid = a->GetFormID();
     const double now = NowSeconds();
     if (a->IsDead() || a->IsDisabled()) {
+        // ★ 2026-09-16: a corpse is not gagged, bound or carrying anything an action could use.
+        // Leaving the markers on would keep her eligible for device actions forever.
+        ClearStateFactions(a);
         std::scoped_lock lk(g_mtx);
         g_release.erase(afid);
         return false;
     }
     const char* dn = a->GetDisplayFullName();   // TESObjectREFR - the name a template sees
     out.name        = dn ? dn : "";
-    out.worn        = Report(a, false);
-    out.wornVisible = Report(a, true);
+    // ★ build 1.2.7: ONE walk fills both views (was Report(a,false) + Report(a,true) - two full walks, every name,
+    // class and tier looked up twice). Same code path as Report, so the text is the same by construction.
+    ReportBoth(a, &out.worn, &out.wornVisible);
     bool on[6];
     for (int c = 0; c < 6; ++c) on[c] = DeviceEquip::IsRestrained(a, c);
+
+    // ★ 2026-09-16: project the state onto the marker factions the SkyrimNet built-ins read.
+    // This is the right place and not merely a convenient one: every one of the six categories is
+    // already computed on this line, the poll already visits every tracked actor every 3 s, and
+    // PromptState::Refresh queues this through SKSE's task interface, so we are on the MAIN
+    // THREAD - which a faction write requires.
+    {
+        bool wearing = false;
+        ForEachWorn(a, [&](RE::TESObjectARMO* w) {
+            if (IsCoveredDevice(w)) { wearing = true; return false; }
+            return true;
+        });
+        SyncStateFactions(a, on, wearing);
+    }
+
     out.gag   = on[0] ? RestraintLabel(a, 0) : std::string();
     out.blind = on[1] ? RestraintLabel(a, 1) : std::string();
     out.arms  = on[2] ? RestraintLabel(a, 2) : std::string();
@@ -5717,12 +7817,125 @@ bool PromptEntry(RE::Actor* a, PromptFields& out)
     return tracked || !out.after.empty() || anyRelease;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ★★ build 1.2.7 (2026-10-29) - THE CHANGE-DRIVEN REFRESH, the WornDevices half.
+//
+// A user on SE reported a 44-132 ms hitch every 3 s with 31 tracked NPCs (HitchHunter, 2026-10-26; diagnosis in
+// Report/VRCD and DDAB Module/Research/2026-10-26_DDAB_Hitch_Report/). The poll rebuilt EVERY NPC's whole entry
+// every 3 s, on SE inside one SKSE task the frame waits for. PromptState now rebuilds an entry only when (1) an event
+// of ours marked her (equip, removal, pull, name, heal, clothing, inventory, the decorator countdown), (2) her text is
+// DUE to change by itself - PromptDue below - or (3) a cheap per-poll signal moved - PromptSignals below.
+// ⛔ THE ONE REAL RISK: an input the text reads that none of the three covers = a stale sentence. The INI switch
+// `[performance] selfcheck = 1` rebuilds the skipped NPCs too and logs any difference (PromptState.cpp).
+// ═══════════════════════════════════════════════════════════════════════════
+namespace
+{
+    // Every wear-hour at which ANY clock-driven word of the worn block can change: HoursText's band edges, SlowLine's
+    // 3 h, every tier's strain phase edges (PhaseOf) and both damp rates' phase edges (DampPhaseOf).
+    // ⚠ The UNION over every tier, on purpose: it never has to know which tier a device is on, so a device can never be
+    // rebuilt LATE - at worst another tier's edge rebuilds her once for nothing.
+    // ⛔ Keep in step with HoursText / SlowLine / PhaseOf / DampPhaseOf (each carries a pointer back here).
+    const std::vector<float>& WearBoundaries()
+    {
+        static const std::vector<float> v = [] {
+            if (!g_scLoaded) LoadScalesIni();
+            std::vector<float> b = { 0.25f, 1.0f, 3.0f, 8.0f, 24.0f, 72.0f };
+            for (int i = 0; i < 4; ++i) {
+                for (int t = 1; t < 11; ++t) b.push_back(g_sc.phase[i] * g_sc.tier[t].mult);
+                b.push_back(g_sc.phase[i] * g_sc.dampMult);
+                b.push_back(g_sc.phase[i] * g_sc.dampSealedMult);
+            }
+            std::sort(b.begin(), b.end());
+            b.erase(std::unique(b.begin(), b.end()), b.end());
+            logger::info("[PROMPT-STATE] {} wear-clock edge(s) between {:.2f} h and {:.1f} h - an entry is rebuilt when one comes due",
+                         b.size(), b.front(), b.back());
+            return b;
+        }();
+        return v;
+    }
+}
+
+// When her entry can next change BY ITSELF, with nothing equipped and nothing pushed: the earliest wear edge of any
+// device she has a clock for, the next third of any after-state's life (and its end, and phase 5's reflow edge), and
+// the next 20-s step of any release countdown. Called right after PromptEntry composed her. +inf = never.
+// ⚠ `day` / `real` = PromptClock read BEFORE she was composed (the review): an edge that falls between that reading
+// and the composition is then simply due at once - one rebuild too many, never one edge skipped.
+void PromptDue(std::uint32_t afid, float day, double real, float& dueDay, double& dueReal)
+{
+    dueDay  = std::numeric_limits<float>::infinity();
+    dueReal = std::numeric_limits<double>::infinity();
+    const auto& edges = WearBoundaries();
+    std::scoped_lock lk(g_mtx);
+    if (auto it = g_on.find(afid); it != g_on.end()) {
+        for (const auto& [dfid, w] : it->second) {
+            const float h = (day - w.when) * 24.0f;
+            const auto  e = std::upper_bound(edges.begin(), edges.end(), h);
+            if (e != edges.end()) dueDay = (std::min)(dueDay, w.when + *e / 24.0f);
+        }
+    }
+    if (auto ia = g_after.find(afid); ia != g_after.end()) {
+        for (const auto& [tier, r] : ia->second) {
+            // LifeStage reads the elapsed share in thirds, from the healed start and (phase 5, healed) the unhealed one.
+            const float span   = r.endDay - r.startDay;
+            const float start0 = r.startDay + r.healShift;
+            const float edge[] = { r.startDay + span / 3.0f, r.startDay + 2.0f * span / 3.0f, r.endDay, r.segADay,
+                                   start0 + span / 3.0f, start0 + 2.0f * span / 3.0f };
+            for (const float d : edge)
+                if (d > day) dueDay = (std::min)(dueDay, d);
+        }
+    }
+    if (auto ir = g_release.find(afid); ir != g_release.end()) {
+        for (int c = 0; c < 6; ++c) {
+            const double at = ir->second.at[c];
+            if (at <= 0.0) continue;
+            double next = real;   // past its last step: ReleaseCount clears it on the next read - due now
+            for (int step = 1; step <= 3; ++step)
+                if (at + step * kReleaseStepS > real) { next = at + step * kReleaseStepS; break; }
+            dueReal = (std::min)(dueReal, next);
+        }
+    }
+}
+
+// What can change her text with no event of ours, read every poll because it is cheap: bit 0 = dead or disabled
+// (PromptEntry clears her factions and drops her), bit 1 = DD's zadVibratorFaction ("It is running right now" -
+// DD adds and removes it, we only ever read it), bits 2-7 = the restraint INI's SPELL / MAGIC-EFFECT rules per
+// category (the review: a paralysis or a gag spell turns a category on with no equip at all).
+std::uint32_t PromptSignals(RE::Actor* a)
+{
+    if (!a) return 0;
+    std::uint32_t s = 0;
+    if (a->IsDead() || a->IsDisabled()) s |= 1u;
+    if (auto* f = VibratorFaction(); f && a->IsInFaction(f)) s |= 2u;
+    s |= DeviceEquip::EffectRuleBits(a) << 2;
+    return s;
+}
+
+void PromptClock(float& day, double& real)
+{
+    day  = GameDaysNow();
+    real = NowSeconds();
+}
+
+int PromptBudget()
+{
+    if (!g_scLoaded) LoadScalesIni();
+    return g_sc.perFrame;
+}
+
+bool PromptSelfCheck()
+{
+    if (!g_scLoaded) LoadScalesIni();
+    return g_sc.selfCheck != 0;
+}
+
 void PollStates()
 {
     DeviceEquip::TickHolds();   // the undress hold's 4 s timeout rides this 3 s poll
     auto* task = SKSE::GetTaskInterface();
     if (!task) return;
-    task->AddTask([]() { DrainPendingOff(); });   // held removals (2026-09-13), an SKSE task (BSJobs worker)
+    // held removals (2026-09-13), an SKSE task (BSJobs worker); ★ build 1.2.9: then the skin marks that came due - the only
+    // place the marks helper is dispatched from (a quiet poll: one lock, a few compares, nothing dispatched)
+    task->AddTask([]() { DrainPendingOff(); MarksPoll(); });
     std::vector<std::uint32_t> fids;
     // ★ 1.3.3 (review of 2026-09-14): an actor whose struggle took EVERY tracked device off has left
     // g_on (NoteOff erases her with her last device), so she was never ticked again - no END, no
@@ -5739,7 +7952,10 @@ void PollStates()
     // ★ 1.3.0: the prompt state file - rebuilt every poll, written only if its text changed. Queued
     // before the early return: an actor with nothing on but a release countdown or an after-state
     // still running needs her entry refreshed (the wear-clock and after-state text move with time).
-    task->AddTask([]() { PromptState::Refresh("poll"); });
+    // ★★ build 1.2.7: NOT rebuilt every poll any more - the poll only asks PromptState for a pass, and the pass
+    // rebuilds just the NPCs who were marked, whose text came due, whose cheap signals moved, or who just loaded,
+    // at most [performance] npcsperframe of them per frame. A quiet poll rebuilds nobody.
+    PromptState::Poll();
     if (!struggleOnly.empty()) {
         task->AddTask([struggleOnly = std::move(struggleOnly)]() {
             for (auto fid : struggleOnly) {
@@ -5754,6 +7970,18 @@ void PollStates()
     }
     if (fids.empty()) return;
     task->AddTask([fids = std::move(fids)]() {
+        // build 1.2.7: timed for the once-a-minute [PERF] line - HitchHunter cannot tell this task from the prompt
+        // pass, so the next report has to (it walks every tracked NPC every 3 s, loaded or not; unchanged in 1.2.7).
+        const auto t0 = std::chrono::steady_clock::now();
+        struct Timed {
+            std::chrono::steady_clock::time_point t0;
+            std::size_t                           n;
+            ~Timed()
+            {
+                PromptState::NoteTicks(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                           std::chrono::steady_clock::now() - t0).count()), n);
+            }
+        } timed{ t0, fids.size() };
         for (auto fid : fids) {
             auto* f = RE::TESForm::LookupByID(fid);
             auto* a = f ? f->As<RE::Actor>() : nullptr;
@@ -5858,6 +8086,21 @@ bool WearsFullGradeBoot(RE::Actor* a)
 // that keyword while leaving the eyes clear (the user: "hole for the eye, can
 // see"). Without this the worn line and the blind STATE would contradict each
 // other on the same eyes - the defect class this AddOn keeps paying for.
+// ★ 2026-09-27 (pre-ship review 71 H5): does she wear one of VR Chains & Devices' own devices that binds the hands (a rope
+//    row with hands Front/Back)? The restraint registry (DeviceEquip.cpp ActorRestrained) is keyword-driven and never saw
+//    them: the worn line said "crossed behind the back" while DDSN_BoundHands, the 0780 block and the AddOn's hand rules
+//    all read her hands as free.
+bool WearsOwnHandsBinder(RE::Actor* a)
+{
+    bool hit = false;
+    ForEachWorn(a, [&](RE::TESObjectARMO* w) {
+        const OwnDevice* od = OwnDeviceOf(w);
+        if (od && od->hands != OwnHands::None) { hit = true; return false; }
+        return true;
+    });
+    return hit;
+}
+
 bool WearsSightBlocker(RE::Actor* a)
 {
     if (!a) return false;
@@ -5905,12 +8148,19 @@ void NoteArousal(RE::Actor* a, int value)
 void NoteDeviceName(RE::Actor* a, const char* cls, const char* name)
 {
     if (!a || !cls || !cls[0] || !name || !name[0]) return;
+    bool fresh = false;
     {
         std::scoped_lock lk(g_mtx);
-        g_names[a->GetFormID()][cls] = name;
+        auto& slot = g_names[a->GetFormID()][cls];
+        fresh = (slot != name);
+        slot  = name;
     }
+    // ★ build 1.2.7: the Controller's sweep re-pushes EVERY name every ~30 s. A user's log (2026-10-26, 31 NPCs) carried
+    // ~70 identical "[WORN] name" lines per sweep, and with the change-driven refresh each push would also mark her for a
+    // rebuild. Only a name that is NEW or DIFFERENT is logged and rebuilds her entry - the same rule NoteDeviceRecord had.
+    if (!fresh) return;
     logger::info("[WORN] name 0x{:08X} {} = '{}'", a->GetFormID(), cls, name);
-    PromptState::RequestRefresh("name");                     // 1.3.0: the name arrives ~4 s after the equip
+    PromptState::RequestRefresh("name", a->GetFormID());     // 1.3.0: the name arrives ~4 s after the equip
 }
 
 // ★ THE EXACT-FORMID NAME PUSH (2026-09-13, D4/D9/D10). The Controller's key sweep already walks
@@ -5928,7 +8178,7 @@ void NoteDeviceRecord(RE::Actor* a, std::uint32_t renderedFid, const char* name)
         slot  = name;
     }
     if (fresh) logger::info("[WORN] name 0x{:08X} device 0x{:08X} = '{}'", a->GetFormID(), renderedFid, name);
-    if (fresh) PromptState::RequestRefresh("name");
+    if (fresh) PromptState::RequestRefresh("name", a->GetFormID());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -6015,6 +8265,466 @@ static std::string KeyNameOf(std::uint32_t keyFid)
     return (n && n[0]) ? std::string(n) : std::string("the proper key");
 }
 
+// ★★ THE ADDON'S WINDOW INTO WHAT THE BASE KNOWS ABOUT A WORN DEVICE (2026-09-17).
+//
+// The AddOn DLL decides who may try which way out of a device, and two of the facts it needs exist
+// only here: the device's NAME (a DD rendered half is nameless; the inventory half's name is pushed in
+// by VRTEDD_Controller.PushDeviceKey) and its KEY (DD's deviceKey script property, pushed the same way).
+// Both are pushed at the equip edge AND on the Controller's ~30 s sweep, so a device worn since an old
+// save is covered too.
+//
+// ★ PLAIN C EXPORTS, looked up with GetProcAddress - the same shape SkyrimNet uses for its 35 Public*
+// exports. No interface struct, no version handshake, and it is a SOFT dependency both ways: the Base
+// never knows the AddOn exists, and the AddOn treats a missing export as "Base absent".
+// ⛔ The Base must stay useful standalone. These are passive reads; nothing here calls out.
+//
+// ⚠ LOCKING. g_keys lives under g_mtx, and NameForDevice takes g_mtx ITSELF. So the name export must
+// NOT hold the lock when it calls NameForDevice - a same-thread re-lock of this mutex is exactly the
+// std::system_error "resource deadlock would occur" CTD of 1.3.1 (StruggleTick -> NameForDevice).
+extern "C" __declspec(dllexport)
+int VRTEDD_DeviceKey(std::uint32_t actorFid, std::uint32_t renderedFid, std::uint32_t* outKeyFid)
+{
+    // Returns 1 when the Base has a key RECORD for this device and fills outKeyFid:
+    //   0 = DD requires no key for it (the Base's own struggle code treats that as "taken off"),
+    //   else the FormID of the key that opens it.
+    // Returns 0 when there is no record YET - distinct from "needs no key". A device put on before
+    // the Controller's first sweep has not been read; treat it as unknown, never as unlocked.
+    if (outKeyFid) *outKeyFid = 0;
+    if (!actorFid || !renderedFid) return 0;
+    // ★ VRCD's own devices (h70 D1): the key is a property of the RECORD - one Chain Key for all of them. Answered
+    // before the lock (no g_mtx needed: g_own / g_chainKey are read-only after Install). No key record = 0 ("not
+    // known"); the AddOn then reads VRTEDD_DeviceTraits bit 2 and still treats it as LOCKED (pick / force).
+    if (auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(renderedFid))
+        if (const OwnDevice* od = OwnDeviceOf(dev)) {
+            if (!od->locked || !g_chainKey) return 0;
+            if (outKeyFid) *outKeyFid = g_chainKey->GetFormID();
+            return 1;
+        }
+    std::scoped_lock lk(g_mtx);
+    auto ia = g_keys.find(actorFid);
+    if (ia == g_keys.end()) return 0;
+    auto id = ia->second.find(renderedFid);
+    if (id == ia->second.end()) return 0;
+    if (outKeyFid) *outKeyFid = id->second.keyFid;
+    return 1;
+}
+
+// Is this worn record one of the devices the Base tracks? The AddOn must NOT keep its own copy of
+// IsCoveredDevice - the census, the keywordless table and the framework prefixes live here, and two
+// lists of "what counts as a device" would drift silently (the rule that moved gestures into PPB).
+extern "C" __declspec(dllexport)
+int VRTEDD_IsCoveredDevice(std::uint32_t fid)
+{
+    auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(fid);
+    return (dev && IsCoveredDevice(dev)) ? 1 : 0;
+}
+
+// ★ 2026-09-26 (VRCD h70 D1): what the Base knows about a device BY RECORD, as bits, so the AddOn keeps no copy:
+//   1 covered · 2 locked by record (VRCD's own shackles - no lock keyword to read) · 4 opened by its OWN key only
+//   (★ RETIRED the same day, h70 §1b: DD's skeleton keys open VRCD's shackles too - no row sets it now; the AddOn still
+//   reads it, so a future own-key-only lock needs no AddOn change) · 8 rope · 16 hands behind · 32 hands in front ·
+//   64 VR Chains & Devices' own device (a row of kOwnDevices). 0 = not a device.
+extern "C" __declspec(dllexport)
+int VRTEDD_DeviceTraits(std::uint32_t fid)
+{
+    auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(fid);
+    if (!dev || !IsCoveredDevice(dev)) return 0;
+    int t = 1;
+    if (const OwnDevice* od = OwnDeviceOf(dev)) {
+        t |= 64;
+        if (od->locked) t |= 2;
+        if (od->rope)   t |= 8;
+    }
+    const Restraint r = RestraintOf(dev);
+    if (r == Restraint::HandsBack)  t |= 16;
+    if (r == Restraint::HandsFront) t |= 32;
+    return t;
+}
+
+// A plug, by the Base's own class resolver (DD, ZaZ and DoM plugs alike).
+// ⚠ 2026-09-19: this used to say "the AddOn keeps plugs out of self-removal" - it no longer does.
+// The reachability rule it must not guess at is now exported below, as VRTEDD_PlugBlocked.
+extern "C" __declspec(dllexport)
+int VRTEDD_IsPlug(std::uint32_t fid)
+{
+    auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(fid);
+    return (dev && IsPlugClass(dev)) ? 1 : 0;
+}
+
+// ★ 2026-09-19 - CAN THIS PLUG BE REACHED AT ALL? 1 = something locked over it holds it in,
+// 0 = reachable (or not a plug). This is the INTERNAL layer's rule and it stays here, in the Base:
+// the AddOn asks, it never re-derives (two answers to one question drift silently).
+//
+// ⛔ THE TRAP THAT MADE THIS ITS OWN FUNCTION instead of a call to BlockedSite: BlockedSite lists
+// the PLUG keyword itself among the covers, because it answers "is this SITE sealed" for the access
+// line. Asked about a worn plug, it would find that very plug and answer "blocked" - every plug
+// would hold ITSELF in. So the walk below skips the device under test and tests the others.
+//
+// ⚠ Each cover is lifted by its own permit keyword, exactly as the access line and DD do
+// (`belt.HasKeyword(zad_PermitAnal)`) - a PermitAnal belt does not hold an anal plug in.
+extern "C" __declspec(dllexport)
+int VRTEDD_PlugBlocked(std::uint32_t actorFid, std::uint32_t renderedFid)
+{
+    auto* af  = RE::TESForm::LookupByID(actorFid);
+    auto* a   = af ? af->As<RE::Actor>() : nullptr;
+    auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(renderedFid);
+    if (!a || !dev || !IsPlugClass(dev)) return 0;
+
+    char cls[64];
+    ClassOf(dev, cls, sizeof cls);
+    // ⚠ Anything not resolved as anal is treated as the vaginal site - the generic "Plug" class
+    // has no site of its own, and the belt that would hold one in is the same belt either way.
+    const bool  anal   = _stricmp(cls, "PlugAnal") == 0;
+    const char* permit = anal ? "zad_PermitAnal" : "zad_PermitVaginal";
+    const char* covers[3] = { "zad_DeviousBelt", "zad_DeviousSuit",
+                              anal ? "zad_DeviousPlugAnal" : "zad_DeviousPlugVaginal" };
+
+    for (auto* c : covers) {
+        bool held = false;
+        ForEachWorn(a, [&](RE::TESObjectARMO* w) {
+            if (w != dev && HasKw(w, c) && !HasKw(w, permit)) { held = true; return false; }
+            return true;
+        });
+        if (held) return 1;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport)
+int VRTEDD_DeviceName(std::uint32_t actorFid, std::uint32_t renderedFid, char* outBuf, int bufLen)
+{
+    // The name a player would read: the INVENTORY half's name for a DD pair, the record's own for
+    // ZaZ/DoM. Returns the length written, 0 when nothing is known.
+    if (!outBuf || bufLen <= 0) return 0;
+    outBuf[0] = '\0';
+    auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(renderedFid);
+    if (!dev) return 0;
+    char cls[64];
+    ClassOf(dev, cls, sizeof cls);
+    // ⚠ NOT under g_mtx - NameForDevice locks it itself (see the warning above).
+    std::string nm = NameForDevice(actorFid, dev, cls);
+    if (nm.empty()) {
+        const char* own = dev->GetName();
+        if (own) nm = own;
+    }
+    if (nm.empty()) return 0;
+    CleanDeviceName(nm);
+    const int n = static_cast<int>(std::min<std::size_t>(nm.size(), static_cast<std::size_t>(bufLen - 1)));
+    std::memcpy(outBuf, nm.data(), static_cast<std::size_t>(n));
+    outBuf[n] = '\0';
+    return n;
+}
+
+// ★ build 1.2.3 (2026-09-29, VRCD handover 75 - the user: "make time pass to see if scale is working"): a TEST hook for the
+// AddOn's `ddab` console test. Every device on her reads as `hours` game hours OLDER: her OWN wear stamps move back, never
+// the world clock (GameDaysPassed drives every other mod's timers, rents, cures and quests). The strain / damp phases, the
+// "on for ..." band and the slow line then read exactly as if that time had passed on her; the next 3 s poll re-renders
+// her prompt text. Returns how many devices were aged (0 = she wears nothing the Base tracks, or hours <= 0).
+// ⚠ Only the test calls it. The stamps are her real ones: whatever is aged stays aged until the device comes off.
+// ★ build 1.2.5 (2026-09-30, VRCD handover 80): VR Chains & Devices' device PAIRS, by record - like a Devious Devices device,
+// one of our shackles / ropes is now two ARMOs: the WORN half (biped slots, the mesh on her) and the CARRIED half (no slot -
+// what a pack holds, what lies on the floor, what a hand gesture holds). Returns 1 = `fid` is a worn half (outOther = its carried
+// half), 2 = `fid` is a carried half (outOther = its worn half), 0 = neither. The AddOn swaps them (Pairs.cpp).
+extern "C" __declspec(dllexport)
+int VRTEDD_OwnPair(std::uint32_t fid, std::uint32_t* outOther)
+{
+    if (outOther) *outOther = 0;
+    if (auto it = g_ownWornToCarried.find(fid); it != g_ownWornToCarried.end()) {
+        if (outOther) *outOther = it->second;
+        return 1;
+    }
+    if (auto it = g_ownCarriedToWorn.find(fid); it != g_ownCarriedToWorn.end()) {
+        if (outOther) *outOther = it->second;
+        return 2;
+    }
+    return 0;
+}
+
+// Every pair at once (worn[i] <-> carried[i]) - for a sweep that must look at all of them. Returns how many were written.
+extern "C" __declspec(dllexport)
+int VRTEDD_OwnPairList(std::uint32_t* outWorn, std::uint32_t* outCarried, int cap)
+{
+    int n = 0;
+    for (const auto& [worn, carried] : g_ownWornToCarried) {
+        if (n >= cap) break;
+        if (outWorn) outWorn[n] = worn;
+        if (outCarried) outCarried[n] = carried;
+        ++n;
+    }
+    return n;
+}
+
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugAgeWear(std::uint32_t actorFid, float hours)
+{
+    if (!actorFid || !(hours > 0.0f)) return 0;
+    int n = 0;
+    {
+        std::scoped_lock lk(g_mtx);
+        auto it = g_on.find(actorFid);
+        if (it == g_on.end()) return 0;
+        for (auto& [dfid, w] : it->second) {
+            w.when -= hours / 24.0f;
+            ++n;
+        }
+    }
+    logger::info("[WORN] TEST: 0x{:08X}'s {} device(s) aged by {:.2f} game hours (the AddOn's ddab console test)", actorFid, n, hours);
+    PromptState::RequestRefresh("test-age", actorFid);
+    return n;
+}
+
+// ★ build 1.2.7b (2026-10-30, the AddOn's `ddabf` console test): switch `[performance] selfcheck` on or off for the
+// running game - the test turns it on for its whole run and back to what it was at the end, so the user never edits the
+// INI between steps (memory rule: tests by console sequencer). Returns the setting it replaced (0 / 1).
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugSelfCheck(int on)
+{
+    if (!g_scLoaded) LoadScalesIni();
+    const int was = g_sc.selfCheck;
+    g_sc.selfCheck = on ? 1 : 0;
+    logger::info("[PROMPT-STATE] TEST: selfcheck {} -> {} (the AddOn's ddabf console test)", was, g_sc.selfCheck);
+    if (g_sc.selfCheck && !was) PromptState::RequestRefresh("selfcheck", 0);
+    return was;
+}
+
+// ★ build 1.2.8 (the `ddabf` test's out-cold step): what this Base reads for her right now - OutColdBits in the low byte
+// (1 SimpleBleedoutKO rank 10 · 2 VRTouchEvents KO rank 5 · 4 engine unconscious · 8 engine bleedout) and the RAW
+// life-state field in the next byte, so a run can show whether the engine field agrees with Papyrus. -1 = no such actor.
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugOutCold(std::uint32_t actorFid)
+{
+    auto* f = RE::TESForm::LookupByID(actorFid);
+    auto* a = f ? f->As<RE::Actor>() : nullptr;
+    if (!a) return -1;
+    return static_cast<int>(OutColdBits(a) | (static_cast<std::uint32_t>(a->GetLifeState()) << 8));
+}
+
+// ★ build 1.2.9 THE SKIN MARKS - what the helper (VRTE_DDZaZ_Marks.Apply, on the Papyrus VM) did with one mark the DLL sent
+// it; site 0 = her whole call is done (she may be dispatched again). Takes g_mtx for the record only; dispatches nothing.
+// result: 1 on her skin · 2 cleared · 3 nothing of ours was there to clear · 0 no free slot in its band (never taken from
+// another mod) · -1 she has no 3D right now · -3 its slot no longer holds its texture (a SlaveTats sync?) · -4 this
+// RaceMenu has fewer overlay slots than the band.
+// ★ build 1.2.9 review fix 3: kPostLoadGame / kNewGame (main.cpp) - the END of a load. The marks' 5 s settle counts from here,
+// not from the moment the co-save was read (a long load could have used it up before the first actor even attached).
+void NoteGameLoaded()
+{
+    std::scoped_lock lk(g_mtx);
+    g_marksLoading = false;
+    g_marksLoadAt  = NowSeconds();
+}
+
+void NoteMarkResult(std::uint32_t actorFid, int site, int stage, float alpha, int result, const char* node)
+{
+    if (site == 0) {
+        std::scoped_lock lk(g_mtx);
+        g_marksInFlight.erase(actorFid);
+        return;
+    }
+    auto* f = RE::TESForm::LookupByID(actorFid);
+    auto* a = f ? f->As<RE::Actor>() : nullptr;
+    const char* dn = a ? a->GetDisplayFullName() : nullptr;        // ⛔ law 18: the name before the lock
+    const std::string her = dn ? dn : "";
+    const char* what = nullptr;
+    float left = 0.0f;
+    std::string migrated;                                           // 1.2.9e: the migration's line (said after the lock)
+    {
+        std::scoped_lock lk(g_mtx);
+        auto ia = g_marks.find(actorFid);
+        if (ia == g_marks.end()) return;
+        auto im = ia->second.find(site);
+        if (im == ia->second.end()) return;
+        Mark& m = im->second;
+        const float day = GameDaysNow();
+        left = (std::max)(0.0f, (m.endDay - day) * 24.0f);
+        switch (result) {
+        case 1:
+            what        = m.shown >= 1 ? "restaged on her skin" : "painted on her skin";
+            m.shown      = stage;
+            m.shownAlpha = alpha;
+            m.failStage  = -1;
+            m.node       = node ? node : "";
+            break;
+        case 2:
+        case 3:
+            what    = result == 2 ? "cleared from her skin" : "cleared (nothing of ours was on her skin any more)";
+            // ★ 1.2.9e THE MIGRATION ENDS HERE: the old-path clear's own answer (a clear is always stage 0, and a migrating
+            // mark's call holds no other clear) - only now is the older build's path forgotten (it was cleared when the ops
+            // were BUILT, so an unsent / lost / no-3D call or a save landing first stranded it)
+            if (stage == 0 && !m.migrateFrom.empty()) {
+                const int  wm   = (MarkFileOk(m.tex.c_str()) && !m.retire) ? MarkStage(m, day) : 0;
+                migrated        = std::format("an older build's texture '{}' -> {}, {} (the art ships in DDAB since 1.2.9d)",
+                                              m.migrateFrom, result == 2 ? "cleared from her skin" : "not on her skin any more",
+                                              wm > 0 ? "painted again with '" + MarkPathNow(m) + "'"
+                                                     : std::string("not painted again (its life is over or its site has no art)"));
+                m.migrateFrom.clear();
+            }
+            m.shown = 0;
+            m.node.clear();
+            // ★ 1.2.9e: no erase here - the next poll (3 s) drops an over / retired / no-art record in ONE place (its step 1,
+            // which also forgets her "waiting" entry and recomputes the next edge)
+            g_marksDirty = true;
+            break;
+        case 0:
+            what        = "skipped - no free overlay slot in its band (never taken from another mod); tried again at its next third";
+            m.failStage = stage;
+            m.shown     = -1;
+            break;
+        case -1:
+            what = "waits - she had no 3D when the helper ran";
+            g_marksWaiting.insert(actorFid);
+            break;
+        case -3:
+            // ★ review fix 1c: ONE repaint per mark life. A second loss means our slot keeps vanishing (another mod clearing it)
+            // or the helper cannot recognise it - repainting would claim a new slot each third. Stopped until its next NEW write
+            // (MarkOf renewing it); at its end a clear is still tried (shown -2 = maybe still on her skin).
+            if (!m.repainted) {
+                what         = "lost its slot (no slot of its band holds its texture - a SlaveTats sync?) - painted again ONCE, on the next poll";
+                m.repainted  = true;
+                m.shown      = -1;
+                g_marksDirty = true;
+            } else {
+                what        = "lost its slot a SECOND time - not painted again in this life (a clear is still tried at its end)";
+                m.failStage = 98;
+                m.shown     = -2;
+            }
+            break;
+        case -4: {
+            const bool first = g_marksToldNoBand.insert((static_cast<std::uint64_t>(actorFid) << 8) | static_cast<std::uint64_t>(site)).second;
+            what        = first ? "skipped - this RaceMenu has fewer overlay slots than its band (said once for her and this site)"
+                                : nullptr;
+            m.failStage = 99;
+            m.shown     = -1;
+            break;
+        }
+        default:
+            what = "an unknown answer from the helper";
+            break;
+        }
+    }
+    if (!migrated.empty())
+        logger::info("[MARKS] 0x{:08X} '{}' {}: {}", actorFid, her, MarkSiteWord(site), migrated);
+    if (!what) return;                                              // a repeat of something already said once
+    logger::info("[MARKS] 0x{:08X} '{}' {} {}: alpha {:.3f}, third {}{}{}, {:.1f} game h left", actorFid, her,
+                 MarkSiteWord(site), what, alpha, stage, (node && *node) ? " - " : "", node ? node : "", left);
+}
+
+// ★ build 1.2.9 (the AddOn's `ddabf` test): one line per skin mark of hers ("site=1 neck alpha=0.238 stage=3 lifeLeft=11.95h
+// written=1 ... tex=..."), joined by '\n' into out (cut at cap). alpha = what her current third should show; written = 1 when the
+// helper confirmed exactly that on her skin. Returns how many marks she has; -1 = no such actor.
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugMarks(std::uint32_t actorFid, char* out, int cap)
+{
+    if (out && cap > 0) out[0] = '\0';
+    auto* f = RE::TESForm::LookupByID(actorFid);
+    if (!f || !f->As<RE::Actor>()) return -1;
+    std::string s;
+    int n = 0;
+    const float day = GameDaysNow();
+    {
+        std::scoped_lock lk(g_mtx);
+        if (auto it = g_marks.find(actorFid); it != g_marks.end()) {
+            const MarksLook look = MarksLookLocked(actorFid);             // 1.2.9b: the look test (mode 0 = normal)
+            for (const auto& [site, m] : it->second) {
+                const int   st  = MarkStage(m, day);
+                const float al  = MarkWantAlpha(m, st, look);
+                const bool  upd = st > 0 && m.shown == st && std::fabs(m.shownAlpha - al) <= 0.001f &&
+                                  m.plain == MarkWantPlain(site, look) && m.migrateFrom.empty() && !m.retire;
+                // tex = the path on her skin NOW (the plain one during look 2); it stays the last field (it holds spaces)
+                // ★ 1.2.9d: floor= / full= = the rule's ends ([marks] floor, capped at full / [marks] alpha) - the test reads them
+                // ★ 1.2.9f: floor= = the first ladder step (capped at its own strength), full= = the last; steps= = the whole ladder
+                // ([marks] strengths) - the test reads its expected strengths off it
+                s += std::format("{}site={} {} alpha={:.3f} base={:.3f} floor={:.3f} full={:.3f} steps={:.2f}/{:.2f}/{:.2f}/{:.2f} "
+                                 "strength={:.3f} worn={:.2f}h stage={} shown={} "
+                                 "lifeLeft={:.2f}h life={:.2f}h phase={} heals={} look={} written={} node={} tex={}",
+                                 s.empty() ? "" : "\n", site, MarkSiteKey(site), al, m.baseAlpha,
+                                 (std::min)(g_sc.markFloor, m.baseAlpha), g_sc.markAlpha, g_sc.markSteps[0], g_sc.markSteps[1],
+                                 g_sc.markSteps[2], g_sc.markSteps[3],
+                                 g_sc.markAlpha > 0.0f ? m.baseAlpha / g_sc.markAlpha : 0.0f, m.worn, st, m.shown,
+                                 (std::max)(0.0f, (m.endDay - day) * 24.0f), (m.endDay - m.startDay) * 24.0f, m.phase,
+                                 m.heals, look.mode, upd ? 1 : 0, m.node.empty() ? std::string("-") : m.node, MarkPathNow(m));
+                ++n;
+            }
+        }
+    }
+    if (out && cap > 0) {
+        const std::size_t k = (std::min)(s.size(), static_cast<std::size_t>(cap - 1));
+        std::memcpy(out, s.data(), k);
+        out[k] = '\0';
+    }
+    return n;
+}
+
+// ★ build 1.2.9 (the `ddabf` test): her skin marks read as `hours` game hours OLDER - their own lives move earlier, never the
+// world clock - so a mark reaches its next third / its end without waiting; the next 3 s poll writes it. Returns how many.
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugAgeMarks(std::uint32_t actorFid, float hours)
+{
+    if (!actorFid || !(hours > 0.0f)) return 0;
+    int n = 0;
+    {
+        std::scoped_lock lk(g_mtx);
+        auto it = g_marks.find(actorFid);
+        if (it == g_marks.end()) return 0;
+        for (auto& [site, m] : it->second) {
+            m.startDay -= hours / 24.0f;
+            m.endDay   -= hours / 24.0f;
+            ++n;
+        }
+        g_marksDirty = true;
+    }
+    logger::info("[MARKS] TEST: 0x{:08X}'s {} mark(s) aged by {:.2f} game hours (the AddOn's ddabf console test)", actorFid, n, hours);
+    return n;
+}
+
+// ★ build 1.2.9b THE LOOK TEST (the AddOn's ddabf, after the user saw NO mark on 11-01 although RaceMenu held every texture in
+// its slot): mode 1 = every live mark of hers at one alpha · 2 = the same + her Collygon marks (neck, upper arms) cleared and re-made
+// with the PLAIN path (no leading backslash - the SlaveTats guard off for HER marks only) · 0 = back to normal: each third's alpha,
+// the INI's paths (the plain ones are cleared and re-made guarded). The next 3 s poll writes it (one helper call, as always).
+// ★ 1.2.9c THE STRENGTH LADDER: `alpha` = the alpha of that look (0 < alpha <= 1; anything else = [marks] alpha, full look C) -
+// the ladder is 0.50 / 0.40 / 0.30 / 0.20 (the user, 11-01: at ~0.24 he saw nothing, at 0.50 he saw them). An AddOn of 1.7.7 calls
+// this with two arguments: its `alpha` is then undefined, and anything outside (0, 1] falls back to full look C.
+// ★ 1.2.9f: "full" = the last ladder step ([marks] strengths, 1.00); ddabf 1.7.10 shows the four steps 0.30 / 0.50 / 0.75 / 1.00.
+// Returns how many marks she has; -1 = no such actor. Session state only (cleared at a load).
+extern "C" __declspec(dllexport)
+int VRTEDD_DebugMarksLook(std::uint32_t actorFid, int mode, float alpha)
+{
+    auto* f = RE::TESForm::LookupByID(actorFid);
+    if (!f || !f->As<RE::Actor>()) return -1;
+    if (!g_scLoaded) LoadScalesIni();
+    const float a = (alpha > 0.0f && alpha <= 1.0f) ? alpha : g_sc.markAlpha;
+    int n = 0;
+    {
+        std::scoped_lock lk(g_mtx);
+        if (mode == 1 || mode == 2) g_marksLook[actorFid] = MarksLook{ mode, a };
+        else                        g_marksLook.erase(actorFid);
+        if (auto it = g_marks.find(actorFid); it != g_marks.end()) n = static_cast<int>(it->second.size());
+        g_marksDirty = true;
+    }
+    logger::info("[MARKS] TEST: 0x{:08X} look mode {} ({}) for her {} mark(s) (the AddOn's ddabf look test)", actorFid, mode,
+                 mode == 1 ? std::format("every mark at alpha {:.2f}", a)
+                 : mode == 2 ? std::format("every mark at alpha {:.2f}, the Collygon marks on the PLAIN path", a)
+                             : std::string("normal"), n);
+    return n;
+}
+
+// ★ build 1.2.9b (the AddOn's test, B): the WORN rendered half of a DD device she wears whose pair-table inventory half is
+// `invFid` - so the test can take a device off itself when Devious Devices' UnlockDevice fails (11-01: "Cannot add None to a
+// container", zadLibs.psc:427 - the rendered half stayed worn and the test had already removed the inventory half). 0 = none.
+extern "C" __declspec(dllexport)
+std::uint32_t VRTEDD_DebugWornHalfOf(std::uint32_t actorFid, std::uint32_t invFid)
+{
+    auto* f = RE::TESForm::LookupByID(actorFid);
+    auto* a = f ? f->As<RE::Actor>() : nullptr;
+    if (!a || !invFid) return 0;
+    std::uint32_t found = 0;
+    ForEachWorn(a, [&](RE::TESObjectARMO* w) {
+        auto* inv = PairedInventory(w);            // takes g_mtx - not held here
+        if (inv && inv->GetFormID() == invFid) { found = w->GetFormID(); return false; }
+        return true;
+    });
+    return found;
+}
+
 void NoteDeviceKey(RE::Actor* a, std::uint32_t renderedFid, std::uint32_t keyFid, int needed)
 {
     if (!a || !renderedFid) return;
@@ -6066,6 +8776,12 @@ bool HandsBlockedForKeys(RE::Actor* a)
 FreedHow EscapeRouteOf(RE::Actor* a, RE::TESObjectARMO* w, bool handsBlocked)
 {
     if (!a || !w) return FreedHow::Forced;
+    // ★ VRCD's own devices (h70 D1, §1b): unlocked when she carries the Chain Key OR a DD skeleton key, forced otherwise.
+    if (const OwnDevice* od = OwnDeviceOf(w)) {
+        if (!od->locked) return FreedHow::TakenOff;
+        if (handsBlocked) return FreedHow::Forced;
+        return OwnKeyHeldBy(a) ? FreedHow::Unlocked : FreedHow::Forced;
+    }
     // BNSDD deviceIsQuestDevice: zad_BlockGeneric or zad_QuestItem on either half -> no unlock chance.
     auto* inv = PairedInventory(w);   // takes g_mtx
     if (HasKw(w, "zad_QuestItem") || HasKw(w, "zad_BlockGeneric") ||
@@ -6094,6 +8810,73 @@ FreedHow EscapeRouteOf(RE::Actor* a, RE::TESObjectARMO* w, bool handsBlocked)
     const auto c = counts.find(kb);
     const int held = (c != counts.end()) ? static_cast<int>(c->second) : 0;
     return held >= req.needed ? FreedHow::Unlocked : FreedHow::Forced;
+}
+
+// ★ 2026-09-18: Mysticism's self-cast Open Lock at Expert (75) or Master (100). Soft dependency,
+// resolved once; the lookup is verified to come from Mysticism itself (a full ESP, so no ESL caveat,
+// but a wrong-plugin form must never be mistaken for the spell).
+// ★ h70 §1b: "the Chain Key, the Simple Skeleton Key or the Ornate Skeleton Key" - LIVE names (Devious Lore renames DD's).
+static std::string OwnKeyPhrase()
+{
+    std::vector<std::string> names;
+    auto add = [&](RE::TESBoundObject* k) {
+        if (!k) return;
+        std::string n = KeyNameOf(k->GetFormID());
+        if (n.rfind("the ", 0) == 0) n.erase(0, 4);
+        if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
+    };
+    add(g_chainKey);
+    for (auto* k : g_skeletonKeys) add(k);
+    std::string s;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        s += (i == 0) ? "the " : (i + 1 == names.size() ? " or the " : ", the ");
+        s += names[i];
+    }
+    return s.empty() ? std::string("the proper key") : s;
+}
+
+// ★ 2026-09-27 (review 71 H4): the skeleton keys only, by their LIVE names - the sentence a ZaZ lock refuses with.
+static std::string SkeletonKeyPhrase()
+{
+    std::vector<std::string> names;
+    for (auto* k : g_skeletonKeys) {
+        if (!k) continue;
+        std::string n = KeyNameOf(k->GetFormID());
+        if (n.rfind("the ", 0) == 0) n.erase(0, 4);
+        if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
+    }
+    std::string s;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        s += (i == 0) ? "the " : (i + 1 == names.size() ? " or the " : ", the ");
+        s += names[i];
+    }
+    return s.empty() ? std::string("a skeleton key") : s;
+}
+
+static bool PlayerHasOpenLockSpell()
+{
+    static RE::EffectSetting* s_fx[2]{};
+    static bool s_tried = false;
+    if (!s_tried) {
+        s_tried = true;
+        constexpr const char* kMyst = "MysticismMagic.esp";
+        const RE::FormID ids[2] = { 0x3C753E, 0x4B0647 };   // MAG_OpenLockFFSelf75 / ...100
+        if (auto* dh = RE::TESDataHandler::GetSingleton()) {
+            for (int i = 0; i < 2; ++i) {
+                auto* f = dh->LookupForm(ids[i], kMyst);
+                auto* file = f ? f->GetFile(0) : nullptr;
+                if (f && file && _stricmp(file->GetFilename().data(), kMyst) == 0) s_fx[i] = f->As<RE::EffectSetting>();
+            }
+        }
+        logger::info("[WORN] Open Lock as a key: Mysticism Expert {}, Master {}",
+                     s_fx[0] ? "found" : "-", s_fx[1] ? "found" : "-");
+    }
+    auto* pc = RE::PlayerCharacter::GetSingleton();
+    auto* mt = pc ? pc->AsMagicTarget() : nullptr;
+    if (!mt) return false;
+    for (auto* fx : s_fx)
+        if (fx && mt->HasMagicEffect(fx)) return true;
+    return false;
 }
 
 // ★ THE CORE, added at build 3 (2026-09-08) on PPB's ask. It answers a STATE,
@@ -6177,7 +8960,63 @@ static int RemovalDecide(RE::Actor* wearer, RE::TESObjectARMO* device, bool byHa
     // ruling ("you can lock a plug in the orifice, you need a chastity belt on
     // top"). Step 2 above is that path's real barrier and it has already run.
     if (byHand) return 0;                                        // exempt - allow
+
+    // ★★ VRCD's OWN DEVICES (2026-09-26, h70 D1) - locked by RECORD, opened by the Chain Key ("One key for all of them")
+    // - ★ and by DD's skeleton keys (h70 §1b, the user: "skelton key work too"). Before the zad_Lockable shortcut below,
+    // which would wave every keywordless piece through. Only ever 0 or 1: state 2 ("unknown") makes PPB pull a non-DD
+    // piece straight off. No key at all in this install = nothing can be enforced = allowed (never a softlock). An Open
+    // Lock spell is a key here too, as for DD's devices. The key is KEPT (K3). A ROPE row has no lock: untied by hand.
+    if (const OwnDevice* od = OwnDeviceOf(device)) {
+        if (!od->locked || !AnyOwnKeyExists()) return 0;
+        if (PlayerHasOpenLockSpell()) {
+            logger::info("[WORN] REMOVE ALLOWED 0x{:08X} device 0x{:08X} - an Open Lock spell is active on the player (VRCD device)",
+                         wearer->GetFormID(), device->GetFormID());
+            return 0;
+        }
+        auto* pc = RE::PlayerCharacter::GetSingleton();
+        if (auto* k = OwnKeyHeldBy(pc)) {
+            logger::info("[WORN] REMOVE ALLOWED 0x{:08X} device 0x{:08X} - '{}' is held (VRCD device; the key is kept)",
+                         wearer->GetFormID(), device->GetFormID(), k->GetName() ? k->GetName() : "?");
+            return 0;
+        }
+        reason = "This device can only be removed with " + OwnKeyPhrase() + ", and will stay on otherwise.";
+        return 1;
+    }
+    // ★★ ZaZ's LOCKS (2026-09-27, pre-ship review 71 H4). None of ZaZ's 202 wearables carries zad_Lockable, so a
+    //    zbfWornLockable collar or a zbfWornScrewed cuff fell through to "not locked at all" and came off in bare hands -
+    //    while the worn line said "and it is locked on" and the escape menu offered her only key / lockpick / force. The
+    //    user's ruling (2026-09-20): "we normalize ZaZ device to act like DD ... a screwed fastening is a LOCK like any
+    //    other and a restraints key turns it." So a DD skeleton key (either master key) or an Open Lock spell opens it;
+    //    the key is KEPT (the user, 2026-09-27: "key don't melt after use"); no skeleton key in the install = nothing to
+    //    enforce = allowed (never a softlock). zbfWornSliceable alone is a rope and stays hand-removable (falls through).
+    if (!HasKw(device, "zad_Lockable") && (HasKw(device, "zbfWornLockable") || HasKw(device, "zbfWornScrewed"))) {
+        if (g_skeletonKeys.empty()) return 0;
+        if (PlayerHasOpenLockSpell()) {
+            logger::info("[WORN] REMOVE ALLOWED 0x{:08X} device 0x{:08X} - an Open Lock spell is active on the player (ZaZ lock)",
+                         wearer->GetFormID(), device->GetFormID());
+            return 0;
+        }
+        if (auto* k = SkeletonKeyHeldBy(RE::PlayerCharacter::GetSingleton())) {
+            logger::info("[WORN] REMOVE ALLOWED 0x{:08X} device 0x{:08X} - '{}' is held (ZaZ lock; the key is kept)",
+                         wearer->GetFormID(), device->GetFormID(), k->GetName() ? k->GetName() : "?");
+            return 0;
+        }
+        reason = "This device can only be removed with " + SkeletonKeyPhrase() + ", and will stay on otherwise.";
+        return 1;
+    }
     if (!HasKw(device, "zad_Lockable")) return 0;                // not locked at all
+
+    // ★ 2026-09-18 — AN OPEN LOCK SPELL IS A KEY (the user: "a Unlock Expert Spell would also
+    // act like a key if the player cast it on itself"). Mysticism's self-cast Open Expert Lock /
+    // Open Master Lock put MAG_OpenLockFFSelf75 / ...100 on the caster for 30 s; while one is
+    // active, a locked device comes off exactly as it would with its key - including one whose
+    // key record has not been read yet. ⚠ It is a KEY, not a pass: the absolute refusals above
+    // (quest lock, sealed, the magic collar, bound wrists, something worn over it) still stand.
+    if (PlayerHasOpenLockSpell()) {
+        logger::info("[WORN] REMOVE ALLOWED 0x{:08X} device 0x{:08X} - an Open Lock spell is active on the player",
+                     wearer->GetFormID(), device->GetFormID());
+        return 0;
+    }
 
     // ★ LOOKED UP BY THE EXACT RENDERED FORMID (2026-09-10) - see g_keys.
     const std::uint32_t devFid = device->GetFormID();
@@ -6297,6 +9136,300 @@ int RemovalStateOf(RE::Actor* wearer, RE::TESObjectARMO* device, bool byHand)
 {
     std::string ignored;
     return RemovalCheck(wearer, device, byHand, ignored);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// ★★ h70 M3 (the user, 2026-09-26: "yes" - lock VRCD's shackles against the trade menu, the way DD does).
+// DD's rule, zadEquipScript.psc OnContainerChanged :424-489: the PLAYER taking a device a live NPC WEARS out of her
+// inventory (the trade menu, a pickpocket) IS an unlock attempt - with the key it comes off ("You use the key to unlock
+// ..."), without it DD puts it straight back on her ("You lack the key required to free <her> from the <device>.").
+// DD can also hide its worn half (a non-playable rendered record); VRCD's shackles are ONE playable record, so the menu
+// showed them and nothing stopped the take. Now THE SAME GATE AS THE HAND PULL decides (RemovalDecide, byHand = false):
+// the Chain Key, a DD skeleton key or an Open Lock spell opens it; otherwise it goes back on her.
+// HOW "she WAS wearing it" is known: the engine sends two events for one menu take - the UNEQUIP (EquipSink) and the
+// transfer (ContainerSink) - and nothing promises their order. Whichever arrives SECOND, within kOwnTakePairS of the
+// first, decides. A spare she only CARRIED never sends an unequip, so taking it is never refused.
+// ⛔ The give-back is Papyrus, handed out of the sink through TaskRelay (never AddTask in a sink): the SAME item goes back
+//    (the player's RemoveItem with akOtherContainer = her - nothing created, nothing destroyed), and ONLY when that call has
+//    returned is it equipped (a callback chains the two). ★ Review 70c M5: two independent dispatches could destroy it (the
+//    player's copy removed while her EquipItem failed) or lose one (a spare of hers equipped, the taken copy destroyed).
+//    DDAB's own 1.5-s removal hold swallows the off/on flicker, so she is never told the shackle came off.
+// ⛔ The gate reads the player's inventory: MAIN THREAD only. A take arriving on another thread is let through and logged.
+//    A script that moves a worn locked shackle to the player ON the main thread is treated like the menu - as DD does.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════
+namespace {
+    struct OwnMove { std::uint32_t npc = 0, dev = 0; double at = 0.0; };
+    std::mutex           g_ownMoveMtx;
+    std::vector<OwnMove> g_ownUnequips;      // a locked VRCD device came off a live NPC's body
+    std::vector<OwnMove> g_ownTakes;         // ...one of its kind went from her to the PLAYER
+    // ★ review 71 decision 1 (2026-09-27): a locked VRCD device the PLAYER dropped in the world - the dropped reference, kept
+    //    one second so the player branch can pull it straight back when no key opened it.
+    struct OwnDrop { std::uint32_t dev; RE::ObjectRefHandle ref; double at; };
+    std::vector<OwnDrop> g_playerDrops;
+    std::thread::id      g_ownMainThread;
+    constexpr double     kOwnTakePairS = 1.0;
+
+    bool LockedOwn(RE::TESObjectARMO* w) { const auto* od = OwnDeviceOf(w); return od && od->locked; }
+
+    // Pop a matching partner (same npc + device, within the pairing window); stale entries are dropped on the way.
+    bool TakePartner(std::vector<OwnMove>& a_list, std::uint32_t a_npc, std::uint32_t a_dev, double a_now)
+    {
+        bool found = false;
+        std::erase_if(a_list, [&](const OwnMove& m) {
+            if (a_now - m.at > kOwnTakePairS) return true;
+            if (!found && m.npc == a_npc && m.dev == a_dev) { found = true; return true; }
+            return false;
+        });
+        return found;
+    }
+
+    // Runs when the give-back RemoveItem has returned: NOW she has it again - equip it, removal prevented.
+    class ThenEquipOwn final : public RE::BSScript::IStackCallbackFunctor
+    {
+    public:
+        // a_prevent: the engine's prevent-removal flag. TRUE for an NPC (PPB's own hand-equip does the same). FALSE for the
+        // PLAYER (review 71 decision 1): on the player the WATCH is the lock - the flag would make the shackle unremovable
+        // with the key in hand, since no gesture and no menu can ask for it.
+        ThenEquipOwn(std::uint32_t a_npc, std::uint32_t a_dev, bool a_prevent = true)
+            : npc_(a_npc), dev_(a_dev), prevent_(a_prevent) {}
+        void operator()(RE::BSScript::Variable) override
+        {
+            auto* vm  = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            auto* pol = vm ? vm->GetObjectHandlePolicy() : nullptr;
+            auto* n   = RE::TESForm::LookupByID<RE::Actor>(npc_);
+            auto* d   = RE::TESForm::LookupByID<RE::TESObjectARMO>(dev_);
+            if (!vm || !pol || !n || !d) return;
+            const auto h = pol->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), n);
+            if (h == pol->EmptyHandle()) return;
+            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
+            auto* args = RE::MakeFunctionArguments(static_cast<RE::TESForm*>(d), static_cast<bool>(prevent_), true);
+            vm->DispatchMethodCall(h, "Actor", "EquipItem", args, none);
+            delete args;
+        }
+        void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object>&) override {}
+
+    private:
+        std::uint32_t npc_ = 0, dev_ = 0;
+        bool          prevent_ = true;
+    };
+
+    void Notify(std::string a_msg)
+    {
+        TaskRelay::Add([msg = std::move(a_msg)]() {
+            auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            if (!vm) return;
+            auto* args = RE::MakeFunctionArguments(std::string(msg));
+            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
+            vm->DispatchStaticCall("Debug", "Notification", args, cb);
+            delete args;
+        });
+    }
+
+    // Both halves arrived: she was WEARING it and it is in the player's pack now. Decide with the hand pull's gate.
+    void DecideOwnTake(std::uint32_t a_npc, std::uint32_t a_dev)
+    {
+        auto* npc = RE::TESForm::LookupByID<RE::Actor>(a_npc);
+        auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(a_dev);
+        if (!npc || !dev) return;
+        const char* devName = dev->GetName() ? dev->GetName() : "the device";
+        const char* npcName = npc->GetDisplayFullName() ? npc->GetDisplayFullName() : "her";
+        if (std::this_thread::get_id() != g_ownMainThread) {
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}' left 0x{:08X} for the player OFF the main thread (a script moved it) - "
+                         "let through: the gate reads the inventory on the main thread only", a_dev, devName, a_npc);
+            return;
+        }
+        const auto life = npc->GetLifeState();
+        if (life == RE::ACTOR_LIFE_STATE::kDead || life == RE::ACTOR_LIFE_STATE::kDying) {
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}' taken off 0x{:08X}'s body - she is dead: looted, as DD allows",
+                         a_dev, devName, a_npc);
+            return;
+        }
+        std::string reason;
+        const int st = RemovalDecide(npc, dev, /*byHand*/ false, reason);
+        if (st != 1) {
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}' taken off 0x{:08X} '{}' through a menu - UNLOCKED (the gate allows it; the "
+                         "key is kept)", a_dev, devName, a_npc, npcName);
+            Notify(std::string("You unlock the ") + devName + " from " + npcName + ".");
+            return;
+        }
+        logger::info("[WORN] OWN LOCK 0x{:08X} '{}' taken off 0x{:08X} '{}' through a menu WITHOUT a key - put back on her: {}",
+                     a_dev, devName, a_npc, npcName, reason);
+        TaskRelay::Add([a_npc, a_dev]() {
+            auto* vm  = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            auto* n   = RE::TESForm::LookupByID<RE::Actor>(a_npc);
+            auto* d   = RE::TESForm::LookupByID<RE::TESObjectARMO>(a_dev);
+            auto* pc  = RE::PlayerCharacter::GetSingleton();
+            auto* pol = vm ? vm->GetObjectHandlePolicy() : nullptr;
+            if (!vm || !n || !d || !pc || !pol) return;
+            const auto hP = pol->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), pc);
+            if (hP == pol->EmptyHandle()) {
+                logger::warn("[WORN] OWN LOCK 0x{:08X}: could not give the shackle back to 0x{:08X} (no script handle for the "
+                             "player) - the take stands", a_dev, a_npc);
+                return;
+            }
+            // the SAME item back to her; the callback equips it once it is hers again
+            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> then(new ThenEquipOwn(a_npc, a_dev));
+            auto* args = RE::MakeFunctionArguments(static_cast<RE::TESForm*>(d), static_cast<std::int32_t>(1), true,
+                                                   static_cast<RE::TESObjectREFR*>(n));
+            vm->DispatchMethodCall(hP, "ObjectReference", "RemoveItem", args, then);
+            delete args;
+        });
+        Notify(reason);
+    }
+
+    class OwnTakeSink final : public RE::BSTEventSink<RE::TESContainerChangedEvent>
+    {
+    public:
+        RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* e,
+                                              RE::BSTEventSource<RE::TESContainerChangedEvent>*) override
+        {
+            // ★ build 1.2.7: a covered device going INTO or OUT OF an inventory moves DDSN_Carrying (HasSpareDevice, synced
+            // in PromptEntry). The 3 s poll used to re-sync everyone; now both ends of the move are marked. Through the
+            // relay (RequestRefresh never calls AddTask from here). Every other item moving in the game costs one lookup.
+            if (e && (e->oldContainer || e->newContainer)) {
+                if (auto* moved = RE::TESForm::LookupByID<RE::TESObjectARMO>(e->baseObj); moved && IsCarriedDevice(moved)) {   // 1.2.8
+                    if (e->oldContainer) PromptState::RequestRefresh("inventory", e->oldContainer);
+                    if (e->newContainer) PromptState::RequestRefresh("inventory", e->newContainer);
+                }
+            }
+            // ★ review 71 decision 1 (2026-09-27): the PLAYER dropped one of our locked devices into the world (old = the
+            //    player, new = nothing). Remember the dropped reference for a second: if the unequip a moment ago found no
+            //    key, PlayerRelock pulls THAT reference back into the pack and puts it on again.
+            if (e && e->oldContainer == 0x14 && e->newContainer == 0 && !g_own.empty()) {
+                if (auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(e->baseObj); dev && LockedOwn(dev)) {
+                    std::scoped_lock lk(g_ownMoveMtx);
+                    g_playerDrops.push_back({ e->baseObj, e->reference, NowSeconds() });
+                }
+                return RE::BSEventNotifyControl::kContinue;
+            }
+            if (!e || e->newContainer != 0x14 || !e->oldContainer || e->oldContainer == 0x14 || g_own.empty())
+                return RE::BSEventNotifyControl::kContinue;
+            auto* dev = RE::TESForm::LookupByID<RE::TESObjectARMO>(e->baseObj);
+            if (!dev || !LockedOwn(dev)) return RE::BSEventNotifyControl::kContinue;
+            if (!RE::TESForm::LookupByID<RE::Actor>(e->oldContainer)) return RE::BSEventNotifyControl::kContinue;
+            const double now = NowSeconds();
+            bool decide = false;
+            {
+                std::scoped_lock lk(g_ownMoveMtx);
+                decide = TakePartner(g_ownUnequips, e->oldContainer, e->baseObj, now);
+                if (!decide) g_ownTakes.push_back({ e->oldContainer, e->baseObj, now });
+            }
+            if (decide) DecideOwnTake(e->oldContainer, e->baseObj);
+            return RE::BSEventNotifyControl::kContinue;
+        }
+    };
+    OwnTakeSink g_ownTakeSink;
+
+    // (in the unnamed namespace: EquipSink declared it there)
+    void NoteOwnUnequip(RE::Actor* a, RE::TESObjectARMO* w)
+    {
+        if (!a || !w || a->IsPlayerRef() || !LockedOwn(w)) return;
+        const double now = NowSeconds();
+        bool decide = false;
+        {
+            std::scoped_lock lk(g_ownMoveMtx);
+            decide = TakePartner(g_ownTakes, a->GetFormID(), w->GetFormID(), now);
+            if (!decide) g_ownUnequips.push_back({ a->GetFormID(), w->GetFormID(), now });
+        }
+        if (decide) DecideOwnTake(a->GetFormID(), w->GetFormID());
+    }
+
+    // ★★ REVIEW 71 DECISION 1 (2026-09-27, the user: "the player will need the key"). A VRCD shackle locked on the PLAYER
+    //    used to be plain unremovable: it went on with the engine's prevent-removal flag, no gesture targets the player,
+    //    and the trade-menu watch only knows an NPC's body. Devious Devices handles ITS devices with a script that asks for
+    //    the key when the inventory half is removed; ours is one plain record DD never sees. So the same idea, with our own
+    //    machinery: the shackle goes on the player WITHOUT the flag (the AddOn's PutOnNow/PutOnSelfNow from 1.4.0, and the
+    //    re-equip below), and this branch watches the player's own unequip. With the Chain Key, a skeleton key or an Open
+    //    Lock spell it comes off ("You unlock the ..."); without, it goes straight back on with the gate's own sentence -
+    //    and if it was DROPPED, the dropped reference itself is pulled back first (ObjectReference.AddItem of a reference
+    //    moves THAT reference into the container - nothing is created), then equipped from the callback. Key kept (K3).
+    //    ⛔ Never AddTask from this sink: TaskRelay, as everything else here. ⛔ Never EquipItem a form the player no longer
+    //    carries: it would CREATE a copy (KB: "an EquipItem on someone without it CREATES a copy") - hence the count test.
+    void PlayerRelock(std::uint32_t a_dev)
+    {
+        auto* vm  = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        auto* pol = vm ? vm->GetObjectHandlePolicy() : nullptr;
+        auto* pc  = RE::PlayerCharacter::GetSingleton();
+        auto* d   = RE::TESForm::LookupByID<RE::TESObjectARMO>(a_dev);
+        if (!vm || !pol || !pc || !d) return;
+        const char* devName = d->GetName() ? d->GetName() : "the device";
+        const auto hP = pol->GetHandleForObject(static_cast<RE::VMTypeID>(RE::FormType::ActorCharacter), pc);
+        if (hP == pol->EmptyHandle()) {
+            logger::warn("[WORN] OWN LOCK 0x{:08X} '{}': no script handle for the player - the lock lets it go", a_dev, devName);
+            return;
+        }
+        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> none;
+        const auto counts  = pc->GetInventoryCounts([d](RE::TESBoundObject& o) { return &o == d; });
+        const auto c       = counts.find(d);
+        const bool carried = c != counts.end() && c->second > 0;
+        if (carried) {                                              // a plain menu unequip: it is still in the pack
+            auto* args = RE::MakeFunctionArguments(static_cast<RE::TESForm*>(d), false, true);
+            vm->DispatchMethodCall(hP, "Actor", "EquipItem", args, none);
+            delete args;
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}': back on the player (still carried)", a_dev, devName);
+            return;
+        }
+        RE::ObjectRefHandle ref{};
+        bool found = false;
+        {
+            std::scoped_lock lk(g_ownMoveMtx);
+            const double now = NowSeconds();
+            std::erase_if(g_playerDrops, [&](const OwnDrop& m) {
+                if (now - m.at > kOwnTakePairS) return true;
+                if (!found && m.dev == a_dev) { found = true; ref = m.ref; return true; }
+                return false;
+            });
+        }
+        auto ptr = found ? ref.get() : RE::NiPointer<RE::TESObjectREFR>{};
+        auto* r  = ptr.get();
+        if (!r) {
+            logger::warn("[WORN] OWN LOCK 0x{:08X} '{}' left the player's pack but was not dropped in the world (a script moved "
+                         "it) - the lock lets it go", a_dev, devName);
+            return;
+        }
+        // the dropped reference itself comes back (AddItem of a REFERENCE moves it into the container); the callback equips it
+        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> then(new ThenEquipOwn(0x14, a_dev, /*prevent*/ false));
+        auto* args = RE::MakeFunctionArguments(static_cast<RE::TESForm*>(r), static_cast<std::int32_t>(1), true);
+        vm->DispatchMethodCall(hP, "ObjectReference", "AddItem", args, then);
+        delete args;
+        logger::info("[WORN] OWN LOCK 0x{:08X} '{}': the player dropped it - the dropped reference comes back and goes on again",
+                     a_dev, devName);
+    }
+
+    void PlayerOwnUnequip(RE::Actor* a, RE::TESObjectARMO* w)
+    {
+        if (!a || !w || !a->IsPlayerRef() || !LockedOwn(w) || !AnyOwnKeyExists()) return;
+        const char* devName = w->GetName() ? w->GetName() : "the device";
+        if (std::this_thread::get_id() != g_ownMainThread) {
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}' came off the player OFF the main thread (a script) - let through: the gate "
+                         "reads the inventory on the main thread only", w->GetFormID(), devName);
+            return;
+        }
+        std::string reason;
+        const int st = RemovalDecide(a, w, /*byHand*/ false, reason);   // the same rule as on an NPC: it reads the PLAYER's keys
+        if (st != 1) {
+            logger::info("[WORN] OWN LOCK 0x{:08X} '{}' taken off the player - UNLOCKED (the gate allows it; the key is kept)",
+                         w->GetFormID(), devName);
+            Notify(std::string("You unlock the ") + devName + ".");
+            return;
+        }
+        logger::info("[WORN] OWN LOCK 0x{:08X} '{}' taken off the player WITHOUT a key - put back on: {}", w->GetFormID(), devName,
+                     reason);
+        const std::uint32_t dev = w->GetFormID();
+        TaskRelay::Add([dev]() { PlayerRelock(dev); });
+        Notify(reason);
+    }
+}
+
+void ArmOwnLockWatch()
+{
+    g_ownMainThread = std::this_thread::get_id();              // Install runs at kDataLoaded, on the main thread
+    if (auto* holder = RE::ScriptEventSourceHolder::GetSingleton()) {
+        holder->AddEventSink<RE::TESContainerChangedEvent>(&g_ownTakeSink);
+        logger::info("[WORN] own-lock watch armed: VR Chains & Devices' locked shackles taken off a live NPC through a menu "
+                     "need the key (the Chain Key, a skeleton key or an Open Lock spell), or they go straight back on her - and "
+                     "the PLAYER's own locked shackle needs the key too, or it goes straight back on (build 1.2.2)");
+    }
 }
 
 // ── 1.3.5: DD's orgasm SIGNAL, the pose's clip length, the credit guards ─────────────────────────
@@ -6484,7 +9617,7 @@ void OnDDOrgasmSignal(const std::string& name)
     auto* a = matches.front();
     const std::uint32_t fid = a->GetFormID();
     if (DeviceEquip::SceneOnNow()) return;             // D5: credited there, never posed
-    if (a->IsDead() || a->IsDisabled() || !a->Is3DLoaded() || a->IsUnconscious()) return;
+    if (a->IsDead() || a->IsDisabled() || !a->Is3DLoaded() || IsOutCold(a)) return;   // 1.2.8: IsOutCold
     // Seated or mounted, DD's IsAnimating is already true and it plays no clip - nothing to hold off.
     if (a->IsOnMount() || a->AsActorState()->GetSitSleepState() != RE::SIT_SLEEP_STATE::kNormal) return;
     int n = 0;
@@ -6547,6 +9680,10 @@ struct TalkState {
     bool   playing     = false;  // AudioStarted without its AudioEnded yet
     double endedAt     = -1.0;   // last AudioEnded
     int    remaining   = 0;      // remainingQueueSize at that AudioEnded
+    // ★ 1.1.3: HER OWN lines written but not yet voiced - +1 per SpeechStarted from her, -1 per her
+    // AudioStarted. Per SPEAKER, unlike remainingQueueSize (which may count everyone's queue, and a
+    // global purge on someone else's lines is exactly what the talk-cut must never do).
+    int    pending     = 0;
 };
 std::mutex                                   g_talkMtx;   // held only to touch the map, never while calling out
 std::unordered_map<std::uint32_t, TalkState> g_talk;
@@ -6585,9 +9722,9 @@ public:
         const double now = NowSeconds();
         std::scoped_lock lk(g_talkMtx);
         auto& t = g_talk[fid];
-        if (sStart)      { t.preparingAt = now; t.completeAt = -1.0; }
+        if (sStart)      { t.preparingAt = now; t.completeAt = -1.0; ++t.pending; }
         else if (sDone)  { t.completeAt = now; }
-        else if (aStart) { t.playing = true; t.preparingAt = -1.0; t.completeAt = -1.0; }
+        else if (aStart) { t.playing = true; t.preparingAt = -1.0; t.completeAt = -1.0; if (t.pending > 0) --t.pending; }
         else             { t.playing = false; t.endedAt = now;
                            const long long r = JsonIntField(json, "remainingQueueSize");
                            t.remaining = r < 0 ? 0 : static_cast<int>(r); }
@@ -6607,6 +9744,13 @@ bool IsTalking(std::uint32_t fid)
     const TalkState& t = it->second;
     if (t.playing) return true;                                                          // her voice is playing
     if (t.remaining > 0 && t.endedAt >= 0.0 && now - t.endedAt < 2.0) return true;        // between two of her lines
+    // ★ 1.1.3 (2026-09-18) BETWEEN TWO OF HER SENTENCES, HOWEVER LONG THE VOICE TAKES. SkyrimNet writes a
+    // reply as several sentences and voices them one by one. Measured that evening: her 3 sentences were
+    // written at 20:00:57, sentence 1 played 59.1 -> 01:00.7, the gag went on at 01:02.8 while TTS was still
+    // rendering sentence 2 (it started at 01:03.0) - 2.18 s after sentence 1, past the 2.0 s window above, so
+    // she read "not talking" and sentences 2-3 of the pre-gag reply played unmuffled. While any of HER lines
+    // is still unvoiced she is mid-reply: the same 15 s bound as "written, voice on its way" (max 12.7 s).
+    if (t.pending > 0 && t.endedAt >= 0.0 && now - t.endedAt < 15.0) return true;
     if (t.preparingAt >= 0.0) {
         if (t.completeAt < 0.0) return now - t.preparingAt < 20.0;                        // her reply is being written
         // 1.3.10: 15 s, was 5. Measured over 94 replies (SkyrimNet logs 09-14/15): written -> voice median 2.0 s,
@@ -7143,6 +10287,7 @@ static LayerInfo LayerOfSites(RE::TESObjectARMO* w)
 // from blocking? Prefix scan, so it needs no keyword list to maintain.
 bool IsFrameworkItem(RE::TESObjectARMO* w)
 {
+    if (OwnDeviceOf(w)) return true;   // ★ VRCD (h70 D1): a framework device - the slot gate protects it like DD's
     auto* kwf = w ? w->As<RE::BGSKeywordForm>() : nullptr;
     if (!kwf) return false;
     for (std::uint32_t i = 0; i < kwf->GetNumKeywords(); ++i) {
@@ -7296,6 +10441,12 @@ std::string DeviceSlotConflict(RE::Actor* target, RE::TESForm* device)
 // the Papyrus eligibility natives - so they can never disagree.
 std::string EquipBlockedBy(RE::Actor* target, RE::TESForm* device)
 {
+    // ★ build 1.2.5: a VRCD CARRIED half is judged as the worn half it becomes (PPB's hand gesture and the AddOn pass the
+    // carried half; it has no slot and no class of its own, and would otherwise fail OPEN past every rule below).
+    if (device) {
+        if (auto it = g_ownCarriedToWorn.find(device->GetFormID()); it != g_ownCarriedToWorn.end())
+            if (auto* worn = RE::TESForm::LookupByID(it->second)) device = worn;
+    }
     std::string why = DeviceSlotConflict(target, device);
     return why.empty() ? ClothingBlockOn(target, device) : why;
 }
@@ -7533,6 +10684,7 @@ static std::string DeviceWhat(RE::TESObjectARMO* w, const char* cls, const char*
 {
     const char* what = ClassLine(cls);
     if (!what || !w) return {};
+    if (const auto* od = OwnDeviceOf(w); od && od->what) return od->what;   // ★ VRCD (h70 D1): not "the arm cuffs"
     if (rope)
         if (const char* r = RopeClassLine(cls)) what = r;
 
@@ -7743,14 +10895,25 @@ static std::string RemovalClauses(RE::TESObjectARMO* w)
     // 3) - and it is exactly what an NPC would act on. One clause, by the
     // strongest marker present. DD records carry none of these; nothing
     // changes for them.
+    // ⚠ 2026-09-20 - THIS CLAUSE USED TO END "tools would open it, not a key", and that sentence
+    // was a ZaZ idea we had failed to normalise. The user's ruling: "There is no 'screwed shut'
+    // device in DD, that's a ZaZ thing and we normalize ZaZ device to act like DD" - so a screwed
+    // fastening is a LOCK like any other and a restraints key turns it. The old wording also
+    // contradicted the escape rules the moment they learned about master keys, and a line that
+    // tells an NPC no key can help is exactly the sort of thing a model acts on.
     if (HasKw(w, "zbfWornScrewed"))
-        s += ", and it is screwed shut - tools would open it, not a key";
+        s += ", and it is screwed shut, holding until it is unfastened";
     else if (HasKw(w, "zbfWornLockable"))
         s += ", and it is locked on";
     else if (HasKw(w, "zbfWornManualRemovable"))
         s += ", and it could be worked off by hand";
     else if (HasKw(w, "zbfWornSliceable"))
         s += ", and it would have to be cut away";
+    if (const auto* od = OwnDeviceOf(w)) {                  // ★ VRCD (h70 D1): its ring, and its lock
+        if (od->extra) s += od->extra;
+        if (od->locked) s += ", and it is locked on";
+        else if (od->rope) s += ", and the knots could be untied by someone else's hands, or cut away";   // h70 §1b
+    }
     return s;
 }
 
@@ -7771,6 +10934,7 @@ static std::string RemovalClauses(RE::TESObjectARMO* w)
 static const char* ObserverLine(const char* cls, const char* label, RE::TESObjectARMO* w,
                                 const char* fallback, bool rope)
 {
+    if (const auto* od = OwnDeviceOf(w); od && od->seen) return od->seen;   // ★ VRCD (h70 D1)
     if (IsTailPlug(cls, label, w))      return "a long tail hanging from beneath the tailbone";
     if (_stricmp(cls, "Hood") == 0) {
         if (IsExtremeHoodOpen(label))    return "enclosing the head, with holes left for the eyes";
@@ -7882,8 +11046,148 @@ static const char* ObserverLine(const char* cls, const char* label, RE::TESObjec
 // lock, which is the one fact this event adds - as VRTE's old wearer line did.
 // False = nothing to say: no covered device on those slots, a plug (its own lane), or an
 // unmapped class (the worn block is silent on those too).
+// ★★ THE WORTH LADDER (the user, 2026-09-16) - four rungs, read off the display name.
+//
+// ★ RESTORED from VRTouchEvents' V3DDRegister, which owned this until VRTE deleted it on
+// 2026-09-13; that day's request recorded the device-detail gap as OURS to fill and it was never
+// filled. The user's original rules survive here:
+//   - "is there a scale to the crude part? ... im good with a crude to fancy scale"
+//   - SPIKED outranks decoration, because a spike is a physical fact: "a gilded spiked collar is
+//     a spiked collar". Here it is emitted BESIDE the worth rung rather than instead of it -
+//     the old code had one return slot and had to choose; we have two clauses and do not.
+//   - FINE must beat the base metal in the SAME name. "Steel Ceremonial Posture Collar" read as
+//     crude off "Steel" alone and the user said "that one doesn't look that crude either";
+//     DD-Lore's finished family is Ceremonial / Polished / Ornate and 80 devices carry
+//     "Ceremonial".
+//   - "punishing" IS GONE and stays gone: "that's implying that the person is getting punished.
+//     the pain scale and how long the NPC is left in the device is the punishing part, not the
+//     device itself." The device is an object; what it costs to wear is the strain curve's job.
+//
+// The two middle strings are the user's own wording, carried over verbatim.
+//
+// THE OLD FOURTH RUNG IS DROPPED, and that is a doctrine fix rather than a trim. It returned
+// "It is unmistakably fetish gear." - a statement of PURPOSE. The user ruled on 2026-09-16 that
+// purpose is the LLM's call: "the LLM will decide if the device is a fetish or not for that
+// specific [NPC] according to context, NPC's bio, personality and the device type and
+// description." Telling it the answer preempts the judgement we deliberately reserve for it.
+// Those materials (ebonite / rubber / latex / leather) now take a worth rung like everything else.
+//
+// ORDER IS BY RUNG, HIGH TO LOW, and it is deliberately NOT MaterialLine's order. MaterialLine
+// puts sealed materials ABOVE colour words because "the gold is smooth and heavy" said of a latex
+// garment is a lie about a SENSATION. Worth is a different axis: a gold FINISH on latex genuinely
+// does look costly. The two orders disagree on purpose - do not "fix" one to match the other.
+//
+// NO PRONOUNS in anything returned: this function cannot know the wearer's sex.
+// ★ 2026-09-19 - HOW HARD IT WAS PUT ON. PPB grades the gesture's peak press depth and ships it
+// as the LAST field of both equip payloads (0 gentle / 1 firm / 2 forced, knobs equipForce1U /
+// equipForce2U). It has been arriving since PPB 2.0 and nobody read it - report 29 §0.7 item 5.
+//
+// ★ The user's ruling (2026-09-19): "gentle / 'nothing' / forceful. Normal is not specified, it's
+// normal." So grade 1 returns nullptr and says NOTHING, exactly as WorthLine's rung 2 does. ⛔ Keep
+// the row - deleting it would let firm fall through to a neighbour and read as gentle or forced.
+//
+// ⚠ Mechanism only, no pronouns: the manner of the hands, never how it was meant or felt.
+// ⚠ Only the PLAYER's hands can produce a grade (it comes from a PPB gesture), so a menu, script
+// or quest equip never reaches this - those call QueueFitted with kForceUnknown.
+static const char* ForceLine(int force)
+{
+    if (force == 0) return "and it was eased into place slowly, without hurry";
+    if (force == 2) return "and it was forced into place, dragged shut hard against the skin";
+    return nullptr;                       // 1 = firm, or unknown: normal needs no telling
+}
+
+static const char* WorthLine(const char* name)
+{
+    if (!name || !name[0]) return nullptr;
+
+    // RUNG 4 - rare and precious. Stalhrim leads it on the user's ruling (2026-09-16):
+    // "Stalhrim is a really hard and rare material, more than gold and ebonite." It sits above
+    // gold deliberately, so the Gold row below must never be reached for a stalhrim device.
+    if (NameHas(name, "Stalhrim"))
+        return "and it is stalhrim, rare enough that few smiths could have made it at all";
+    if (NameHas(name, "Soulgem") || NameHas(name, "Soul Gem") || NameHas(name, "Welkynd") ||
+        NameHas(name, "Atronach") || NameHas(name, "Pearl")  || NameHas(name, "Jewel"))
+        return "and it is precious work, worth more than most would earn in a season";
+
+    // RUNG 3 - fine. The user's original string, unchanged.
+    if (NameHas(name, "Gold")    || NameHas(name, "Silver")     || NameHas(name, "Silk")    ||
+        NameHas(name, "Velvet")  || NameHas(name, "Elegant")    || NameHas(name, "Lace")    ||
+        NameHas(name, "Ceremonial") || NameHas(name, "Polished") || NameHas(name, "Ornate") ||
+        NameHas(name, "Chromed") || NameHas(name, "Shiny"))
+        return "and it is finely made and looks expensive";
+
+    // RUNG 2 - NORMAL, AND IT SAYS NOTHING (the user, 2026-09-16: "the wording 'workmanlike'...
+    // it's a bit weird, remove it please. Normal don't need to be explained much, they are
+    // normal"). The manufactured middle - sealed rubbers, tanned leather, the better metals - is
+    // the unmarked default, so worth is remarked on ONLY when it is remarkable: crude, fine or rare.
+    //
+    // ⛔ THE BAND STAYS AS AN EXPLICIT SILENT RETURN - do not delete these rows. They still have to
+    // WIN before rung 1 is tested, or a name carrying both (a "Steel Chain Collar", an "Oil Rope
+    // Harness") would fall through to "roughly made, heavy and plain" and call ordinary gear crude.
+    // Matching here and saying nothing is the behaviour; removing the rows would change it.
+    if (NameHas(name, "Ebonite") || NameHas(name, "Rubber") || NameHas(name, "Latex") ||
+        NameHas(name, "Oil")     || NameHas(name, "Waxed")  || NameHas(name, "Leather") ||
+        NameHas(name, "Steel")   || NameHas(name, "Copper") || NameHas(name, "Soapstone"))
+        return nullptr;
+
+    // RUNG 1 - crude. The user's original string, unchanged.
+    if (NameHas(name, "Rusty")  || NameHas(name, "Iron")   || NameHas(name, "Chain") ||
+        NameHas(name, "Prison") || NameHas(name, "Wooden") || NameHas(name, "Wood")  ||
+        NameHas(name, "Crude")  || NameHas(name, "Hemp")   || NameHas(name, "Rough") ||
+        NameHas(name, "Rope")   || NameHas(name, "Primitive"))
+        return "and it is roughly made, heavy and plain";
+
+    return nullptr;
+}
+
+// A spike is a physical fact about the inside of a device, so it is reported whatever the thing
+// is worth. VRTE's original wording, now a clause rather than a whole-line override.
+static const char* SpikeLine(const char* name)
+{
+    if (!name || !name[0]) return nullptr;
+    if (NameHas(name, "Spike") || NameHas(name, "Thorn") || NameHas(name, "Barbed"))
+        return "and the inside of it is spiked";
+    return nullptr;
+}
+
+// ★★ THE EQUIP-MOMENT MATERIAL REGISTER (the user, 2026-09-16: "a second short register at the
+// equip event").
+//
+// MaterialLine is a STANDING SENSATION - "the rubber is smooth and airtight", true of an hour
+// from now as much as of this second - and it is wired to the worn-device block, where it has
+// exactly one call site. At the moment a device goes on, the honest register is different: what
+// it is like AS IT IS PUT ON. Same materials, different tense, deliberately short so the equip
+// event does not turn into the worn block.
+//
+// Rope is not listed: FittedLines already says "made of rope rather than leather or metal"
+// immediately before this, and saying it twice in one sentence reads as a stutter.
+//
+// NO PRONOUNS.
+static const char* FittedMaterial(const char* name)
+{
+    if (!name || !name[0]) return nullptr;
+    if (NameHas(name, "Stalhrim"))   return "bitterly cold, and slow to take any warmth from the skin";
+    if (NameHas(name, "Soulgem") || NameHas(name, "Soul Gem") || NameHas(name, "Welkynd") ||
+        NameHas(name, "Atronach"))   return "the gem set in it stirring faintly as it settles into place";
+    if (NameHas(name, "Ebonite") || NameHas(name, "Rubber") || NameHas(name, "Latex") ||
+        NameHas(name, "Oil")     || NameHas(name, "Waxed"))
+                                     return "smooth rubber, clinging as it seals against the skin";
+    if (NameHas(name, "Silk") || NameHas(name, "Velvet") || NameHas(name, "Lace") ||
+        NameHas(name, "Scarf"))      return "soft cloth, light where it lies";
+    if (NameHas(name, "Gold") || NameHas(name, "Silver") || NameHas(name, "Polished") ||
+        NameHas(name, "Chromed"))    return "polished metal, cold and smooth as it closes";
+    if (NameHas(name, "Copper"))     return "smooth metal, quick to take body heat";
+    if (NameHas(name, "Wood") && !NameHas(name, "with Wood Bit"))
+                                     return "hard wood, unyielding as it is drawn up";
+    if (NameHas(name, "Rusty"))      return "rough, rusted iron, gritty under the fingers";
+    if (NameHas(name, "Iron") || NameHas(name, "Steel"))
+                                     return "cold metal, heavier than it looks";
+    if (NameHas(name, "Leather"))    return "stiff leather, creaking as it is drawn tight";
+    return nullptr;
+}
+
 bool FittedLines(RE::Actor* a, std::uint32_t slotMask, const char* heldName, bool locked,
-                 std::string& label, std::string& detail, std::string& seen)
+                 int force, std::string& label, std::string& detail, std::string& seen)
 {
     label.clear();
     detail.clear();
@@ -7934,14 +11238,39 @@ bool FittedLines(RE::Actor* a, std::uint32_t slotMask, const char* heldName, boo
 
     detail = what;
     if (rope) detail += ", made of rope rather than leather or metal";
+    if (const auto* od = OwnDeviceOf(dev); od && od->locked) locked = true;   // ★ VRCD's own shackles lock (h70 D1)
     if (locked) {
         // ⚠ A knot is not a lock (the user on "Black Rope Neck Binds", 2026-08-27) - VRTE's
         // V3DDHeldOn wording. And a line that already says "locked"/"locks" is not told twice.
+        //
+        // ★ 2026-09-16: at the equip MOMENT these describe the ACT of closing, not the resulting
+        // state (the user: "a locking device should be explained to the NPC that 'the (device
+        // type) click in place as the locking mechanism engage', and rope one are told they are
+        // tie snug in place").
+        // ⚠ ONLY FittedLines changed. RemovalClauses and the worn block still report the STATE,
+        // and they must: by the time those render, the closing already happened. Do not "align"
+        // them - a standing block that says "clicks shut" every render is a lie about the clock.
         if (rope)
-            detail += ", and the knots are pulled tight enough that they will not come undone by hand";
+            detail += ", and the knots are drawn snug and pulled tight, past working loose by hand";
         else if (!ContainsNoCase(what.c_str(), "lock"))
-            detail += ", and it is locked on";
+            detail += ", and the lock clicks shut as the mechanism engages";
     }
+
+    // ★ 2026-09-19: HOW it was put on, straight after the closing act and before the registers -
+    // it belongs with "what it feels like going on", not with what the thing is worth.
+    if (const char* fl = ForceLine(force)) { detail += ", "; detail += fl; }
+
+    // ★ 2026-09-16: the equip-moment registers. Order is deliberate - what it feels like going
+    // on, then what it is worth, then the spike fact last so it lands at the end of the sentence
+    // where it carries most weight.
+    // ⚠ Rope skips the material register: the clause two lines above already named rope, and
+    // saying it twice in one sentence reads as a stutter.
+    if (!rope) {
+        if (const char* fm = FittedMaterial(label.c_str())) { detail += ", "; detail += fm; }
+    }
+    if (const char* wl = WorthLine(label.c_str())) { detail += ", "; detail += wl; }
+    if (const char* sp = SpikeLine(label.c_str())) { detail += ", "; detail += sp; }
+
     detail += RemovalClauses(dev);
 
     // An onlooker is told only what could be seen (the observer principle) - same VisibleOn test
@@ -7951,13 +11280,23 @@ bool FittedLines(RE::Actor* a, std::uint32_t slotMask, const char* heldName, boo
 }
 
 // ⚠ ONE composition, two views - never a forked copy. `observerView` filters
-// the device walk through VisibleOn and drops the access line; tiers, grouping
-// and the cap are the same code, so the two can never drift the way a duplicate
-// would. ★ EXCEPT THE BULLET ITSELF (2026-09-12): an observer's bullet is built
+// the device walk through VisibleOn and drops the access line; tiers and grouping
+// are the same code, so the two can never drift the way a duplicate would
+// (build 1.2.4: there is no cap any more - every device that passes the walk is named). ★ EXCEPT THE BULLET ITSELF (2026-09-12): an observer's bullet is built
 // by ObserverLine above and carries no effect sentences - see why there.
-std::string Report(RE::Actor* a, bool observerView)
+// ★ build 1.2.7: BOTH VIEWS IN ONE WALK. PromptEntry used to call Report twice per NPC (wearer, then observer) - two
+// full walks of her armour with every name, class, tier and material looked up twice. ReportBoth walks once and fills
+// whichever views are asked for; Report(a, view) is ReportBoth with one of them, so the decorators and the player's
+// block keep their exact old behaviour (a lone observer pass still skips - and never stamps - a hidden device first).
+// ⚠ Still ONE composition: the shared prefix below (class, name, reclass, rope, tier, phase, material) is what both
+// views always read; the observer bullet and the wearer line are the two existing branches, now side by side.
+void ReportBoth(RE::Actor* a, std::string* wearerOut, std::string* observerOut)
 {
-    if (!a) return {};
+    if (wearerOut) wearerOut->clear();
+    if (observerOut) observerOut->clear();
+    if (!a || (!wearerOut && !observerOut)) return;
+    const bool wantW = wearerOut != nullptr;
+    const bool wantO = observerOut != nullptr;
     const float now  = GameDaysNow();
     const std::uint32_t afid = a->GetFormID();
 
@@ -7968,7 +11307,8 @@ std::string Report(RE::Actor* a, bool observerView)
     // number of devices on a fully-kitted NPC.
     const Covers cov = CoversOf(a);
 
-    std::vector<Entry> out;
+    std::vector<Entry> outW;   // the wearer's bullets
+    std::vector<Entry> outO;   // the observer's bullets
     std::vector<std::uint32_t> seen;
 
     ForEachWorn(a, [&](RE::TESObjectARMO* w) {
@@ -7977,7 +11317,8 @@ std::string Report(RE::Actor* a, bool observerView)
 
         // ★ THE OBSERVER VIEW (2026-08-30): what someone ELSE can see on her.
         // The wearer's own report is unfiltered - she knows what is inside her.
-        if (observerView && !VisibleOn(a, w)) return true;
+        const bool vis = wantO && VisibleOn(a, w);
+        if (!wantW && !vis) return true;
 
         char cls[64];
         ClassOf(w, cls, sizeof cls);
@@ -8042,21 +11383,23 @@ std::string Report(RE::Actor* a, bool observerView)
         const char* pain = StrainLine(t, ph);
         const char* slow = SlowLine(cls, hrs);
 
-        // The mechanism line and every override on it - one home, see DeviceWhat.
-        const std::string whatLine = DeviceWhat(w, cls, label.c_str(), observerView, rope);
-        what = whatLine.c_str();
-
         // ★★ THE OBSERVER BULLET (2026-09-12) - name + what is visible, nothing felt.
         // Built here and pushed with EMPTY pain/damp, so the effect grouping below
         // skips it and the nerve footnote can never fire on a bystander's list. The
         // rank is the same formula as the wearer's, so the cap keeps the same order.
-        if (observerView) {
+        // (build 1.2.7: beside the wearer's line instead of instead of it - its own DeviceWhat, observer flavour.)
+        if (vis) {
+            const std::string obsWhat = DeviceWhat(w, cls, label.c_str(), true, rope);
             std::string so = "- " + label + ", " +
-                             ObserverLine(cls, label.c_str(), w, what, rope);
+                             ObserverLine(cls, label.c_str(), w, obsWhat.c_str(), rope);
             const int orank = ph * 100 + (magical ? 10 : 0) + static_cast<int>(dfid & 0x07);
-            out.push_back({ so, "", "", NounOf(cls, label.c_str()), orank, false });
-            return true;
+            outO.push_back({ so, "", "", OwnNounOr(w, cls, label.c_str()), orank, false });
         }
+        if (!wantW) return true;
+
+        // The mechanism line and every override on it - one home, see DeviceWhat.
+        const std::string whatLine = DeviceWhat(w, cls, label.c_str(), false, rope);
+        what = whatLine.c_str();
 
         std::string s = "- " + label + " (" + HoursText(hrs, backfilled) + "): " + what;
         if (mat)  { s += " "; s += mat; }
@@ -8285,7 +11628,8 @@ std::string Report(RE::Actor* a, bool observerView)
         // the next says it "fastens to nothing and leaves her free to move". The
         // rope clause already describes what the thing does, so the ornament line
         // is redundant as well as wrong there.
-        if (ClassIsAmbiguous(cls) && !ropeSurface && !posture && !beltComposite) {
+        // ★ VRCD (h70 D1): never on our own shackles - "it fastens to nothing" is false the moment VRChain chains her.
+        if (ClassIsAmbiguous(cls) && !ropeSurface && !posture && !beltComposite && !OwnDeviceOf(w)) {
             const char* rl = RestraintLine(rst);
             if (rl[0]) { s += ", and "; s += rl; }
             else       { s += ", and "; s += OrnamentLine(); }
@@ -8338,22 +11682,28 @@ std::string Report(RE::Actor* a, bool observerView)
         // ★ The fallback is now 0-7, so it can only ever break ties WITHIN an
         // equal phase, never cross the magical bump (10) or the phase band (100).
         int rank = ph * 100 + (magical ? 10 : 0) + static_cast<int>(dfid & 0x07);
-        out.push_back({ s, fxPain, fxDamp, NounOf(cls, label.c_str()), rank,
-                        ph >= 5 && (t == kStrainArms || t == kStrainLimb ||
-                                    t == kStrainClamp || t == kStrainMitt) });
+        outW.push_back({ s, fxPain, fxDamp, OwnNounOr(w, cls, label.c_str()), rank,
+                         ph >= 5 && (t == kStrainArms || t == kStrainLimb ||
+                                     t == kStrainClamp || t == kStrainMitt) });
         return true;
     });
 
+    // build 1.2.7: the composition below is unchanged - it runs once per view asked for, on that view's bullets.
+    auto compose = [&](std::vector<Entry>& out, const bool observerView) -> std::string {
     if (out.empty()) return {};
 
     std::stable_sort(out.begin(), out.end(),
                      [](const Entry& x, const Entry& y) { return x.rank > y.rank; });
 
-    // ⚠ TOKEN CEILING. Six lines is roughly 90 tokens; an NPC in a full set can
-    // wear a dozen pieces and there is no value in listing every strap. The tail
-    // is counted, never silently dropped.
-    constexpr std::size_t kMax = 6;
-    const std::size_t nShow = (std::min)(out.size(), kMax);
+    // ★ build 1.2.4 (2026-09-30) - NO CAP. The user, after the first `ddab` console test folded a plug into "and 1 more
+    // piece(s) of locked gear": "A plug should always be named, they are one of the most intrusive device. Yes, more than 6.
+    // Every device should be told for the wearer. Only the visible one for the observer."
+    // So: the WEARER's report names every device she wears; the OBSERVER's names every device the visibility rule lets
+    // through (the walk above already dropped the hidden ones). Before this a six-line ceiling (kMax, 2026-08) dropped the
+    // lowest strain rank first - and a plug has no strain tier, so it was always the first name to go.
+    // ⛔ Do not bring a ceiling back for tokens: a device the LLM is not told about does not exist for it.
+    // The order stays strain-first (the sort above): the urgent rows still lead.
+    const std::size_t nShow = out.size();
 
     // ── the grouping pass: count each effect sentence across the SURVIVORS ──
     std::unordered_map<std::string, int> fxCount;
@@ -8411,13 +11761,6 @@ std::string Report(RE::Actor* a, bool observerView)
         }
     }
 
-    if (out.size() > kMax) {
-        char t[64];
-        std::snprintf(t, sizeof t, "- and %zu more piece(s) of locked gear.\n",
-                      out.size() - kMax);
-        body += t;
-    }
-
     // ★ THE NON-MONOTONE RULE. Stated once, only when it can apply, because it
     // ⚠ TRUE ONLY of the two pain tiers that actually reach nerve conduction
     // block. The suit tier also reaches phase 5, but its last phase is skin
@@ -8451,6 +11794,18 @@ std::string Report(RE::Actor* a, bool observerView)
                 "rather than easing.)\n";
 
     return body;
+    };
+
+    if (wantW) *wearerOut = compose(outW, false);
+    if (wantO) *observerOut = compose(outO, true);
+}
+
+std::string Report(RE::Actor* a, bool observerView)
+{
+    std::string s;
+    if (observerView) ReportBoth(a, nullptr, &s);
+    else              ReportBoth(a, &s, nullptr);
+    return s;
 }
 
 
@@ -8458,8 +11813,10 @@ std::string Report(RE::Actor* a, bool observerView)
 // SKSE co-save. Without this the clock resets on every load and every device
 // reads as freshly applied — which would make the whole feature lie after the
 // first reload rather than fail loudly.
+// ★ build 1.2.9: TWO records now - the wear times ('VDWD', unchanged: SaveWear is the old OnSave body) and the skin marks
+// ('VDMK', SaveMarks). A save from an older build simply has no marks record.
 // ─────────────────────────────────────────────────────────────────────────────
-void OnSave(SKSE::SerializationInterface* intf)
+static void SaveWear(SKSE::SerializationInterface* intf)
 {
     if (!intf->OpenRecord(kRecordType, kVersion)) {
         logger::warn("[WORN] could not open the save record - wear times will be lost.");
@@ -8493,10 +11850,20 @@ void OnSave(SKSE::SerializationInterface* intf)
     logger::info("[WORN] saved wear times for {} actor(s).", nActors);
 }
 
+void OnSave(SKSE::SerializationInterface* intf)
+{
+    SaveWear(intf);
+    SaveMarks(intf);            // ★ build 1.2.9
+}
+
 void OnLoad(SKSE::SerializationInterface* intf)
 {
     std::uint32_t type = 0, version = 0, length = 0;
     while (intf->GetNextRecordInfo(type, version, length)) {
+        if (type == kMarksRecordType) {          // ★ build 1.2.9: the skin marks
+            LoadMarks(intf, version);
+            continue;
+        }
         if (type != kRecordType) continue;
         // ⚠ v1 IS STILL READ. Discarding it would throw away every wear time in
         // an existing playthrough to gain one bit; a v1 record simply has no
@@ -8560,7 +11927,21 @@ void OnRevert(SKSE::SerializationInterface*)
     // it" beside the worn block, and a different save inherited residuals by FormID. Session
     // state, like the claims. g_devNames likewise (the pair map is record data and stays).
     g_after.clear();
+    g_healStream.clear();       // 1.2.6: the heal's same-application windows belong to the session too
+    g_parkedHeal.clear();       // 1.2.6b: so do heals waiting for a held removal (those are cleared just above)
+    g_potionDrunk.clear();      // 1.2.6b: and the drunk-potion / self-heal stamps of route C
+    g_selfHealSeen.clear();
     g_devNames.clear();
+    // ★ build 1.2.9: the skin marks belong to the timeline that made them - a load brings its own back (LoadMarks), and
+    // nothing is written to an overlay while it settles (kMarksSettleS).
+    g_marks.clear();
+    g_marksWaiting.clear();
+    g_marksInFlight.clear();
+    g_marksDirty   = false;
+    g_marksNextDay = std::numeric_limits<float>::infinity();
+    g_marksLoading = false;     // LoadMarks sets it when the save carries marks; kPostLoadGame (NoteGameLoaded) clears it
+    g_marksToldNoBand.clear();
+    g_marksLook.clear();        // 1.2.9b: the look test's modes are session-only
     // ⛔ MISSED until 2026-08-27 although the comment above says "EVERY
     // per-playthrough map". These are steady_clock deadlines keyed by FormID:
     // loading a different save within 45 s could leave an actor under a

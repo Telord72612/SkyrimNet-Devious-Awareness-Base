@@ -71,6 +71,7 @@
 {% if isString(_vd_und) and _vd_und != "" %}
 {% set _p = "he" %}{% set _pp = "his" %}{% set _po = "him" %}
 {% if decnpc(npc.UUID).isFemale %}{% set _p = "she" %}{% set _pp = "her" %}{% set _po = "her" %}{% endif %}
+{% if is_player(npc.UUID) %}{% set _p = decnpc(npc.UUID).name %}{% set _pp = _p + "'s" %}{% set _po = _p %}{% endif %}{# ★ 2026-09-27 (review 71 M17, the user: "yes" - the player's own devices shape the player's line): no guessed pronoun for the player #}
 **HEARING IS BACK — {{ decnpc(npc.UUID).name }} CAN HEAR NORMALLY AGAIN.** The covering has just come off {{ _pp }} ears.
 
 **Write {{ _po }} as someone who hears every word.** {{ _p | capitalize }} catches what is said the first time, follows a normal conversation at a normal volume, recognises a voice across a room, and answers what was actually asked. Speech reaching {{ _po }} now is simply speech — read it as written and respond to its content.

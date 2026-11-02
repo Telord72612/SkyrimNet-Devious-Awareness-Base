@@ -43,6 +43,11 @@
    holding the config lock. Measured across four frozen launches (0-byte logs)
    and five healthy ones. This file needs none of that.
 
+   ★ 2026-09-27 (pre-ship review 71 H6): + VRChain_WornShackle / DDSN_WornRope. VR Chains & Devices'
+   shackles and ropes are covered by RECORD in the Base (no DD/ZaZ keyword, by rule); without these two
+   the bio printed them raw here and then said restraints are "NOT listed here" - the boundary claimed
+   below ("same as IsCoveredDevice") had drifted.
+
    ★ THE FILTER BELOW WAS VALIDATED AGAINST THE RUNNING GAME, not assumed:
      - item.keywords exists and is a list of {editorID}  (SkyrimNet's own test
        prompt uses it; confirmed live - 18 keywords on Carmella's robes)
@@ -69,7 +74,7 @@
     {% set tempered_items = get_tempered_items(actorUUID) %}
     {% for slot, item in npc_equipment %}
         {%- set _kw = [] %}{% for k in item.keywords %}{% set _kw = append(_kw, k.editorID) %}{% endfor %}
-        {%- set _isdev = ("zad_Lockable" in _kw) or ("zbfWornDevice" in _kw) or ("DOMWornDevice" in _kw) or ("zad_DeviousPlug" in _kw) or ("zad_DeviousCollar" in _kw) or ("zad_DeviousBoots" in _kw) or ("zad_DeviousGag" in _kw) or ("zad_DeviousBlindfold" in _kw) or ("zad_DeviousLegCuffs" in _kw) or ("zad_DeviousSuit" in _kw) or ("zad_DeviousGloves" in _kw) or ("zad_DeviousPonyGear" in _kw) or ("zad_DeviousArmCuffs" in _kw) or ("zad_DeviousPlugVaginal" in _kw) %}
+        {%- set _isdev = ("zad_Lockable" in _kw) or ("VRChain_WornShackle" in _kw) or ("DDSN_WornRope" in _kw) or ("zbfWornDevice" in _kw) or ("DOMWornDevice" in _kw) or ("zad_DeviousPlug" in _kw) or ("zad_DeviousCollar" in _kw) or ("zad_DeviousBoots" in _kw) or ("zad_DeviousGag" in _kw) or ("zad_DeviousBlindfold" in _kw) or ("zad_DeviousLegCuffs" in _kw) or ("zad_DeviousSuit" in _kw) or ("zad_DeviousGloves" in _kw) or ("zad_DeviousPonyGear" in _kw) or ("zad_DeviousArmCuffs" in _kw) or ("zad_DeviousPlugVaginal" in _kw) %}
         {% if is_item_enabled(item.formID) and not _isdev %}
             {# Tempered quality, from Beta 25's base copy - kept in the rebase #}
             {% set quality = "" %}
@@ -113,7 +118,7 @@
         {% set tempered_items = get_tempered_items(responseTarget.UUID) %}
         {% for slot, item in target_equipment %}
             {%- set _kw = [] %}{% for k in item.keywords %}{% set _kw = append(_kw, k.editorID) %}{% endfor %}
-            {%- set _isdev = ("zad_Lockable" in _kw) or ("zbfWornDevice" in _kw) or ("DOMWornDevice" in _kw) or ("zad_DeviousPlug" in _kw) or ("zad_DeviousCollar" in _kw) or ("zad_DeviousBoots" in _kw) or ("zad_DeviousGag" in _kw) or ("zad_DeviousBlindfold" in _kw) or ("zad_DeviousLegCuffs" in _kw) or ("zad_DeviousSuit" in _kw) or ("zad_DeviousGloves" in _kw) or ("zad_DeviousPonyGear" in _kw) or ("zad_DeviousArmCuffs" in _kw) or ("zad_DeviousPlugVaginal" in _kw) %}
+            {%- set _isdev = ("zad_Lockable" in _kw) or ("VRChain_WornShackle" in _kw) or ("DDSN_WornRope" in _kw) or ("zbfWornDevice" in _kw) or ("DOMWornDevice" in _kw) or ("zad_DeviousPlug" in _kw) or ("zad_DeviousCollar" in _kw) or ("zad_DeviousBoots" in _kw) or ("zad_DeviousGag" in _kw) or ("zad_DeviousBlindfold" in _kw) or ("zad_DeviousLegCuffs" in _kw) or ("zad_DeviousSuit" in _kw) or ("zad_DeviousGloves" in _kw) or ("zad_DeviousPonyGear" in _kw) or ("zad_DeviousArmCuffs" in _kw) or ("zad_DeviousPlugVaginal" in _kw) %}
             {% if is_item_enabled(item.formID) and not _isdev %}
                 {# Tempered quality, from Beta 25's base copy - kept in the rebase #}
                 {% set quality = "" %}

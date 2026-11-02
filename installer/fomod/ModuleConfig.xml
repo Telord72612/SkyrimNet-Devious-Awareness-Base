@@ -1,14 +1,19 @@
-<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-    xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/Cutleast/FOMOD-Creation-Kit/master/res/schemas/ModConfig5.0.xsd">
+<?xml version="1.0" encoding="UTF-8"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/Cutleast/FOMOD-Creation-Kit/master/res/schemas/ModConfig5.0.xsd">
+
     <moduleName>SkyrimNet Devious Awareness Base 1.0</moduleName>
+
     <requiredInstallFiles>
         <folder source="Base" destination="" />
     </requiredInstallFiles>
+
     <installSteps order="Explicit">
         <installStep name="Awareness">
             <optionalFileGroups order="Explicit">
+
                 <group name="Sensory state (requires SkyrimNet)" type="SelectAny">
                     <plugins order="Explicit">
+
                         <plugin name="Gag awareness">
                             <description>Tells SkyrimNet that a gagged NPC cannot speak.
 
@@ -26,10 +31,9 @@ Installs 0795_vrtedd_gag.prompt and 0791_vrtedd_ungagged.prompt.</description>
                             <files>
                                 <folder source="Gag Awareness" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Recommended" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Recommended" /></typeDescriptor>
                         </plugin>
+
                         <plugin name="Blindness awareness">
                             <description>Tells SkyrimNet that a blindfolded or hooded NPC cannot see.
 
@@ -43,10 +47,9 @@ Installs 0785_vrtedd_blind.prompt and 0792_vrtedd_unblinded.prompt.</description
                             <files>
                                 <folder source="Blindness Awareness" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Recommended" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Recommended" /></typeDescriptor>
                         </plugin>
+
                         <plugin name="Deafness awareness">
                             <description>Tells SkyrimNet that a hooded NPC's hearing is dulled.
 
@@ -60,10 +63,9 @@ Installs 0786_vrtedd_deaf.prompt and 0793_vrtedd_undeafened.prompt.</description
                             <files>
                                 <folder source="Deafness Awareness" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Recommended" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Recommended" /></typeDescriptor>
                         </plugin>
+
                         <plugin name="Restraint awareness">
                             <description>Tells SkyrimNet that a bound NPC cannot use her hands, or cannot walk properly.
 
@@ -75,14 +77,15 @@ Installs 0780_vrtedd_restraint.prompt and 0794_vrtedd_unbound.prompt.</descripti
                             <files>
                                 <folder source="Restraint Awareness" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Recommended" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Recommended" /></typeDescriptor>
                         </plugin>
+
                     </plugins>
                 </group>
+
                 <group name="What other people can see" type="SelectAny">
                     <plugins order="Explicit">
+
                         <plugin name="Observer view (recommended)">
                             <description>Describes an NPC's gear to the person she is TALKING TO, filtered by what is actually visible.
 
@@ -98,10 +101,9 @@ Installs 0950_vrtedd_visible_devices.prompt.</description>
                             <files>
                                 <folder source="Observer View" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Recommended" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Recommended" /></typeDescriptor>
                         </plugin>
+
                         <plugin name="Equipment-list filter (BETA - replaces a SkyrimNet file)">
                             <description>Stops SkyrimNet's own equipment list from naming restraints, so the Observer View above is the only thing that describes them.
 
@@ -115,13 +117,14 @@ Installs 0410_equipment.prompt.</description>
                             <files>
                                 <folder source="Equipment List Filter" destination="" />
                             </files>
-                            <typeDescriptor>
-                                <type name="Optional" />
-                            </typeDescriptor>
+                            <typeDescriptor><type name="Optional" /></typeDescriptor>
                         </plugin>
+
                     </plugins>
                 </group>
+
             </optionalFileGroups>
         </installStep>
     </installSteps>
+
 </config>

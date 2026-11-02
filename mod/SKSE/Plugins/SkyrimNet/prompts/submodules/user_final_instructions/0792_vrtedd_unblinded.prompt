@@ -65,6 +65,7 @@
 {% if isString(_vd_unb) and _vd_unb != "" %}
 {% set _p = "he" %}{% set _pp = "his" %}{% set _po = "him" %}
 {% if decnpc(npc.UUID).isFemale %}{% set _p = "she" %}{% set _pp = "her" %}{% set _po = "her" %}{% endif %}
+{% if is_player(npc.UUID) %}{% set _p = decnpc(npc.UUID).name %}{% set _pp = _p + "'s" %}{% set _po = _p %}{% endif %}{# ★ 2026-09-27 (review 71 M17, the user: "yes" - the player's own devices shape the player's line): no guessed pronoun for the player #}
 **SIGHT IS BACK — {{ decnpc(npc.UUID).name }} CAN SEE AGAIN.** The covering has just come off {{ _pp }} eyes and {{ _p }} is looking at the room with {{ _pp }} own eyes.
 
 **Write {{ _po }} as someone who is seeing.** {{ _p | capitalize }} takes in who is present and recognises them on sight, reads faces and gestures, notices what is in {{ _pp }} surroundings and what is being held in front of {{ _po }}. Describe and react to all of it exactly as {{ _p }} would on any ordinary day.

@@ -92,6 +92,8 @@ namespace WornDevices {
     // report 30 §1-§2 for why this exists (SkyrimNet's own equipment dump
     // already leaks covered devices into the live dialogue prompt).
     std::string Report(RE::Actor* a, bool observerView = false);
+    // ★ build 1.2.7: both views in ONE walk of her armour (either pointer may be null). Report is this with one view.
+    void ReportBoth(RE::Actor* a, std::string* wearer, std::string* observer);
 
     // ★ THE AFTER-STATE (2026-09-10) - what a device leaves behind once it is off, as a
     // prompt block rather than an event. AftermathState: the wearer's text for THIS prompt,
@@ -114,6 +116,21 @@ namespace WornDevices {
     };
     std::vector<std::uint32_t> PromptActors();          // tracked + after-state + release countdown
     bool PromptEntry(RE::Actor* a, PromptFields& out);  // false = nothing to publish for her
+
+    // ★★ build 1.2.7 - the change-driven refresh (PromptState.cpp rebuilds only who changed). Call these right
+    // after PromptEntry / Report composed her, on the same task.
+    //   PromptDue     - when her text can next change BY ITSELF: game day (wear edges, after-state thirds) and
+    //                   real seconds (release steps); +inf = never.
+    //   PromptSignals - what can change her text with no event of ours, cheap enough to read every poll
+    //                   (bit 0 dead/disabled, bit 1 DD's vibrating faction, bits 2-7 the INI's spell/effect rules).
+    //   PromptClock   - the two clocks PromptDue answers in.
+    //   PromptBudget  - VRTE_DDZaZ_Scales.ini [performance] npcsperframe (the user's "2 per frame").
+    //   PromptSelfCheck - [performance] selfcheck: rebuild the skipped NPCs too and log any difference (testing).
+    void          PromptDue(std::uint32_t afid, float day, double real, float& dueDay, double& dueReal);   // day/real: PromptClock BEFORE composing
+    std::uint32_t PromptSignals(RE::Actor* a);
+    void          PromptClock(float& day, double& real);
+    int           PromptBudget();
+    bool          PromptSelfCheck();
 
     // ★ 1.3.1 (VRTouchEvents' request, 2026-09-14): the real display name of the device she wears on
     // any bit of `slotMask` - the inventory half's name through NameForDevice (pushed name -> pair
@@ -164,8 +181,10 @@ namespace WornDevices {
     // the worn block's own mechanism line + removal clauses (`detail`), and what an onlooker
     // could see (`seen`, "" when not visible). False = nothing to say (no covered device on
     // `slotMask`, a plug, or an unmapped class). See the .cpp banner.
+    // ★ `force` is PPB's press grade for the gesture that put it on: 0 gentle · 1 firm ·
+    //   2 forced · anything else = unknown. 1 and unknown say NOTHING (the user, 2026-09-19).
     bool FittedLines(RE::Actor* a, std::uint32_t slotMask, const char* heldName, bool locked,
-                     std::string& label, std::string& detail, std::string& seen);
+                     int force, std::string& label, std::string& detail, std::string& seen);
 
     // ⛔ THE VIBRATION EDGE CAN BE MISSED WITHOUT THIS (found 2026-08-27).
     // Verified in DD's own source: zadLibs.psc:2347-2366 - SetVibrating does
@@ -248,6 +267,9 @@ namespace WornDevices {
     // ★ 2026-09-12: true only if something worn genuinely blocks sight - the
     // Extreme Hood (Open) carries zad_DeviousBlindfold but has eye holes.
     bool WearsSightBlocker(RE::Actor* a);
+    // ★ 2026-09-27 (review 71 H5): she wears one of VR Chains & Devices' own hands-binding devices (a rope row) - the
+    //    restraint registry's arms category asks this first, since those rows carry no arms keyword.
+    bool WearsOwnHandsBinder(RE::Actor* a);
     // ★ 2026-09-12: true only for a FULL-grade boot - the ones that hobble.
     bool WearsFullGradeBoot(RE::Actor* a);
     void NoteArousal(RE::Actor* a, int value);
@@ -271,6 +293,13 @@ namespace WornDevices {
     // her queued lines), and whether a worn device fills or covers the mouth (gags of every framework, all hoods).
     bool IsTalking(std::uint32_t fid);
     bool IsSpeechDevice(RE::TESObjectARMO* w);
+
+    // ★ build 1.2.9 THE SKIN MARKS: what the Papyrus helper VRTE_DDZaZ_Marks.Apply did with one mark the DLL sent it (site 0 =
+    // her whole call is done). result: 1 on her skin · 2 cleared · 3 nothing of ours to clear · 0 no free slot · -1 no 3D ·
+    // -3 its slot lost its texture · -4 no such band on this RaceMenu. The native VRTE_DDZaZ_Native.NoteMarkResult.
+    void NoteMarkResult(std::uint32_t actorFid, int site, int stage, float alpha, int result, const char* node);
+    // ★ build 1.2.9 (review fix 3): the end of a load (kPostLoadGame) or a new game - the marks' post-load settle starts here.
+    void NoteGameLoaded();
 
     // SKSE co-save. The clock is per-playthrough state and must survive a load;
     // without this every device reads as "just put on" after every reload.

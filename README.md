@@ -5,10 +5,10 @@ LLM what restraint gear an NPC is actually wearing, what it is doing to her body
 can see of it. **1,221 Devious Devices records, 222 from ZaZ Animation Pack**, plus Diary of Mine, in 37
 device classes.
 
-**Skyrim SE / AE / VR — one DLL.**
+**Skyrim SE / AE / VR — one DLL.** (AE 1.7.99: SKSE 2.3.0 or later and the matching Address Library.)
 
-> Adult mod. It describes bondage gear on adult NPCs in clinical language. No meshes, no textures, no
-> animations — text and code.
+> Adult mod. It describes bondage gear on adult NPCs in clinical language. No meshes, no animations —
+> text and code, plus a few bruise textures for the skin marks harsh restraints leave (credited below).
 
 ---
 
@@ -30,6 +30,18 @@ SkyrimNet, which knows her personality and history — and this mod does not.
 
 She also answers her own body: a climax, a shock or a blindfolded stumble is a spoken reaction, and a gag
 or hood going on **whoever is currently speaking** cuts her off mid-word.
+
+## New in 1.2.0
+
+- **No more stutter on SE / AE.** An NPC's state is rebuilt only when something about her changes — a device,
+  her clothes, a clock edge, an effect — at most two NPCs per frame, instead of every NPC every few seconds.
+- **Healing.** A healing spell or potion eases what a restraint left behind, and she is told who healed her.
+- **Skin marks** (needs RaceMenu). Harsh restraints leave bruises on the neck, wrists, ankles and upper arms
+  — 30 / 50 / 75 / 100 % strength by how long the gear was worn, half a game day per pain state reached,
+  fading in steps and shorter with healing. Soft, kinky gear leaves none. `[marks]` in `VRTE_DDZaZ_Scales.ini`.
+- **Hoods.** An ordinary hood is no longer a gag; a hood that really covers the mouth (the Execution Hood) is.
+- **Out cold** and **carrying**: an unconscious NPC is recognised, and spare devices in her pack are known.
+- **AE 1.7.99** is supported (built on CommonLibVR / MinLL 4.39.5).
 
 ## Why "Base"
 
@@ -59,6 +71,8 @@ Devious Devices NG · PapyrusUtil.
 
 DD is required even if your gear comes from elsewhere — this mod calls DD's own code for vibration, shock,
 moans and stumbles. DD NG drives the climax animation and brings Open Animation Replacer with it.
+
+**Optional:** RaceMenu — for the skin marks only; without it no mark is painted and everything else works.
 
 **Covered automatically if present:** ZaZ Animation Pack · Diary of Mine · Devious Lore · Deviously
 Accessible · Laura's Bondage Shop. **Not required:** any VR mod — this half is flatscreen-safe.
@@ -243,7 +257,7 @@ the AddOn; the AddOn needs the Base. The split is drawn there so the useful half
 ## For developers
 
 ```
-source/plugin      the SKSE plugin (C++23, CommonLibSSE-NG)
+source/plugin      the SKSE plugin (C++23, CommonLibVR / MinLL 4.39.5 - MIT)
 source/scripts     the Papyrus sources
 source/esp         the ESP as Spriggit YAML
 mod/               the prompts and INIs, as installed
@@ -251,14 +265,15 @@ installer/fomod    the FOMOD definition
 ```
 
 The compiled DLL and ESP are not in the tree — they are on the [release page](../../releases), built from
-this source. Point `COMMONLIB_PATH` and `MOD_OUTPUT` in `source/plugin/CMakeLists.txt` at your own paths.
-The Papyrus compiles against Devious Devices' and SkyrimNet's own sources; compile-time stubs are
+this source. Build `source/plugin` with its `release` preset (vcpkg; `VCPKG_ROOT` set): CommonLib comes from
+the pinned MinLL/CommonLibVR 4.39.5 port in `source/plugin/vcpkg-ports/` (thanks to langfod). The Papyrus compiles against Devious Devices' and SkyrimNet's own sources; compile-time stubs are
 deliberately not redistributed.
 
 ## Licence and credits
 
 [MIT](LICENSE) — use it, change it, build on it, ship it. That is the point of a Base. It covers this
-repository's own code, prompts and settings; see [`NOTICE.md`](NOTICE.md) for what it does not.
+repository's own code, prompts and settings; see [`NOTICE.md`](NOTICE.md) for what it does not. The bruise
+textures in `Textures/Actors/Character/Overlays/DDAB/` are **not** ours and **not** MIT — see below.
 
 Built on **SkyrimNet** by Sever, **Devious Devices**, **Devious Devices NG**, **ZaZ Animation Pack** and
 **Diary of Mine**. `0410_equipment.prompt` is a keyword-filtered fork of SeverActions' version of that file,
@@ -266,10 +281,16 @@ kept so devices are not leaked into an onlooker's equipment list; its origin is 
 
 Thanks to Winds for providing the base information for pain state and scale.
 
+The skin-mark textures (neck, upper arms) are from **Battle Wounds** by **AltNameByeee**
+([LoversLab](https://www.loverslab.com/topic/154719-battle-wounds/); often installed as "Collygon - Battle
+Wounds"), included under new file names with the author's permission: *"As long as proper credit is given,
+I don't mind at all."* The wrist and ankle bands are reshaped from its neck mark. Thank you, AltNameByeee.
+
 No device data is shipped and no plugin is patched — everything this mod says about a device is composed at
 runtime from the records in **your** load order.
 
 **Honestly:** the core has been played — the climax animation and kneel, the shocks, the device going off
 again, blindfolded stumbles, the gag interrupt, the spoken reactions and the live state file all ran in a
-real session. The newest wiring is a session old, and the SE/AE build has never been launched on SE or AE:
-its runtime independence is established by analysis of the binary, not by a boot.
+real session, and every 1.2.0 feature ran in VR under an in-game test that puts devices on an NPC and checks
+each one. The SE/AE build is the same DLL and has not been launched on SE or AE by us: its support for them
+(including the SKSE 2.3.0 flag AE 1.7.99 requires) is checked from the binary, not by a boot.

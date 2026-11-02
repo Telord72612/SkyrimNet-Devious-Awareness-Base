@@ -105,4 +105,8 @@ namespace DeviceEquip {
     // The restraining item's display name, or "". ⚠ "" is NOT "unrestrained" —
     // DD's worn half has no FULL record, so ask IsRestrained separately.
     std::string RestraintName(RE::Actor* a, int cat);
+
+    // ★ build 1.2.7: which categories an INI SPELL / MAGIC-EFFECT rule holds right now (bit = category). The state
+    // file reads it every poll - those rules change with no equip, so nothing else would mark her.
+    std::uint32_t EffectRuleBits(RE::Actor* a);
 }

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(VRTE_DDZaZ LANGUAGES CXX VERSION 1.0.2)
+project(VRTE_DDZaZ LANGUAGES CXX VERSION 1.2.0)
 
 # ---------------------------------------------------------------------------
 # VRTE DD/ZaZ AddOn — the AddOn's OWN SKSE plugin.
@@ -44,7 +44,7 @@ add_commonlibsse_plugin(${PROJECT_NAME}
     src/PromptState.cpp
 
     NAME ${PROJECT_NAME}
-    AUTHOR "telord"
+    AUTHOR "Telord"
     EMAIL ""
     USE_ADDRESS_LIBRARY
     MINIMUM_SKSE_VERSION "2.0.1.04"

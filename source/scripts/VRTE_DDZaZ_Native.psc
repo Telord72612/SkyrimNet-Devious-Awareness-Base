@@ -157,6 +157,12 @@ Function NoteDeviceRecord(Actor akActor, Int aiRenderedFormId, String asName) Gl
 ; did here, so the outcome pairs with the gate's approval in one file. Tag it yourself.
 Function LogLine(String asLine) Global Native
 
+; ★ build 1.2.9 (2026-10-31) - THE SKIN MARKS. VRTE_DDZaZ_Marks.Apply tells the DLL what it did with each mark the DLL
+; sent it (aiSite 0 = her whole call is done). aiResult: 1 on her skin · 2 cleared · 3 nothing of ours was there to
+; clear · 0 no free slot in its band (never taken from another mod) · -1 she had no 3D · -3 its slot no longer holds its
+; texture · -4 this RaceMenu has no such band. Called only by VRTE_DDZaZ_Marks; ships with the matching DLL.
+Function NoteMarkResult(Int aiActorId, Int aiSite, Int aiStage, Float afAlpha, Int aiResult, String asNode) Global Native
+
 ; FormIDs of every actor the DLL is tracking, so the controller polls arousal
 ; for exactly those and nobody else.
 Int[] Function TrackedActors() Global Native

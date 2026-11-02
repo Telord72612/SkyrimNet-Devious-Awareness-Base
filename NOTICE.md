@@ -20,6 +20,13 @@ that mod's own permissions, not by this licence. Its origin is recorded in the f
 REFERENCES to records belonging to Devious Devices - no content from that mod is
 reproduced in it.
 
-This mod ships no meshes, textures, animations or sounds, and patches no plugin.
-Everything it says about a device is composed at runtime from the records present
-in the user's own load order.
+This mod ships no meshes, animations or sounds, and patches no plugin. Everything it
+says about a device is composed at runtime from the records present in the user's own
+load order.
+
+The only textures it ships are the skin-mark bruises in
+`Textures/Actors/Character/Overlays/DDAB/` (release zips only - they are not in this
+repository). The neck and upper-arm art is from Battle Wounds by AltNameByeee
+(LoversLab, topic 154719), included with the author's permission on credit; the wrist
+and ankle bands are reshaped from its neck mark. These textures are NOT covered by the
+MIT licence.

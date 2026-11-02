@@ -637,7 +637,7 @@ EndFunction
 ; the DLL through vrtedd_aftermath - no event.
 
 
-; ── the effect events: vibration / shock / climax / cast / trip ─────────────
+; ── the effect events: vibration / shock / climax / cast / trip / heal (1.2.6) ─────────────
 ; Wording ported VERBATIM from the VRTE originals. Mechanism and sensation
 ; only - never how she takes it.
 Function OnDDZDeviceEffect(String eventName, String strArg, Float numArg, Form sender)
@@ -768,6 +768,39 @@ Function OnDDZDeviceEffect(String eventName, String strArg, Float numArg, Form s
         Else
             selfNarr = many + " locked into " + who + " answered the magic " + vp + " was drawing on, and " + vp + " is " + place + ", and it passed through " + vpp + " without breaking " + vpp + " stride."
             seenNarr = who + " faltered for a moment, breath catching, then carried on."
+        EndIf
+    ElseIf what == "heal"
+        ; ★ build 1.2.6 (2026-10-23, VRCD handover 84) - THE HEAL. The user: "...changing the message to 'the healing
+        ;   potion/spell make the soreness less' or something, so the NPC is aware they been healed ... No telling how a
+        ;   NPC how to act, just stating fact and physical sensation". A healing spell or potion reached an NPC whose body
+        ;   is still coming back from a restraint, and the DLL took a share of what was left of that recovery away.
+        ;   Payload heal|<spell/potion/given/self>|0|<healer or ->|<what it eased> (the DLL never sends an empty field).
+        ;   PERSISTENT - it falls through to RegisterPersistentEvent below: she knows it happened and carries it, and how
+        ;   she takes it is hers (a spoken reaction is forced only for a climax, a trip or a shock). visible is always 0:
+        ;   an ache easing is felt, not seen, so no witness line. Fact and sensation only; long literals on purpose (a
+        ;   short "The " / "A " literal can come back lowercase from the case-insensitive string cache).
+        if f.Length < 5
+            return
+        EndIf
+        String healer = f[3]
+        String eased  = f[4]
+        if phase == "potion"
+            selfNarr = "The healing potion " + who + " drank has eased what the restraint left behind: " + eased + "."
+        ElseIf phase == "given"
+            ; 1.2.6b: Gift by Hand VR - the PLAYER pressed a potion to her head (healer = the player). GiftByHandSN
+            ;   tells the act itself ("<player> fed <potion> to <her>."), so this says only what it did to her body,
+            ;   in the same words - one owner per act.
+            if healer != "-"
+                selfNarr = "The healing potion " + healer + " fed " + who + " has eased what the restraint left behind: " + eased + "."
+            Else
+                selfNarr = "The healing potion fed to " + who + " has eased what the restraint left behind: " + eased + "."
+            EndIf
+        ElseIf phase == "self"
+            selfNarr = who + "'s own healing spell has eased what the restraint left behind: " + eased + "."
+        ElseIf healer != "-"
+            selfNarr = "A healing spell from " + healer + " has reached " + who + " and eased what the restraint left behind: " + eased + "."
+        Else
+            selfNarr = "A healing spell has reached " + who + " and eased what the restraint left behind: " + eased + "."
         EndIf
     Else
         return

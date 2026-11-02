@@ -6,6 +6,7 @@
 #include "WornDevices.h"
 #include "PromptState.h"
 #include "VrteDdzGateAPI.h"
+#include "VmCall.h"       // 1.1.8: presence-proven static calls (report 54)
 
 namespace logger = SKSE::log;
 
@@ -24,121 +25,128 @@ namespace logger = SKSE::log;
 //   DD    — driven through the engine (ActorEquipManager), never patched
 // =============================================================================
 
-// ⛔ BUMPED 2026-09-03. This said {1,0,0} while the package shipped as
-// V1.1-beta, and the DLL carries NO VS_FIXEDFILEINFO - so the banner below
-// is the ONLY version a user or the author can see. Every beta report cited
-// the wrong build, and "is the new DLL actually loaded?" was unanswerable
-// on a mod whose entire purpose is collecting SE/AE logs.
-// 1.2.0 on 2026-09-10: the beta with the removal gate, key capture and the
-// gag/blindfold enforcement. The banner says "Database" because this DLL
-// ships in DD SN Database - the AddOn is a separate mod with no DLL.
-// 1.2.2 on 2026-09-10: device narration moved to the AddOn, the after-state became a
-// 3-prompt block, and the gate is handed to PPB only with the AddOn loaded.
-// 1.2.1 on 2026-09-10: the key-test fixes - the undress hold, keyed approvals for the
-// AddOn key rule, the slot gate, mannequins excluded, refusals logged.
-// 1.2.3 on 2026-09-13: the observer view, boot grades, hood layers + the Extreme Hood pair,
-// pony gag + Shibari, DoM restraints; masturbation relay gone (VRTouchEvents'); the three
-// dead gesture renames dropped; the hand-equip device detail (DeviceFitted) and hand-moved
-// unclassed plugs left to VRTouchEvents. ⚠ Pairs with VRTouchEvents built 2026-09-13 or later.
-// 1.2.4 on 2026-09-13: the integration review's fix list - climaxes credited only while a
-// device runs (D1), nothing done to an unconscious NPC (D3), the scene gate on every effect
-// and device line + a 15 s post-scene grace (D2/D5), names filed by rendered FormID + the
-// pair map so the EQUIP gate finally reads a name (D4/D9/D10), quest flags on the inventory
-// half (D7), the cast-vibration stop edge quiet (D12), residuals cleared on revert (D6), the
-// pacing event on the hand-plug route (D16), leash collars refused (F2), shock edge with its
-// sites (D14). ⚠ Ships with the matching VRTE_DDZaZ_Native.pex (NoteDeviceRecord).
-// 1.2.5 on 2026-09-13 (the first VR session on 1.2.4): DD's off->on re-asserts no longer
-// narrate as real removals/equips (deferred removals, echo for every class, already-worn =
-// no change); the shock-marker effect no longer reads as a jolt; the equip gate reads names
-// from the shipped pair table (VRTE_DDZaZ_Pairs.ini); a woken KO gets her bound-arm pose back.
-// 1.2.6 on 2026-09-13: the climax POSE (DD's standing clip over its floor clip for climaxes
-// 1-3, the edged/kneel clip from the 4th, arousal to 50 after), the 100 lane (a vibrating device
-// at full arousal goes off by itself), and the capitalised-pronoun strings gone from the
-// Controller's lines (Papyrus's case-insensitive string cache handed back "she").
-// 1.2.7 on 2026-09-14 (VRTouchEvents' request "PlugRefitEcho" part A): the WHOLE removal is held,
-// not just its line - DD's off->on re-fit no longer restarts a device's wear clock, writes a false
-// after-state, or erases her climax count / 100-lane cooldown; the churn echo is retired (it could
-// only swallow a real removal now); held removals are cleared at a load and never saved.
-// 1.2.8 on 2026-09-14 (the user: "cell load and gears equipping don't affect our state and
-// effect"): a device off her body but still in her inventory (a DD strip, outfit re-apply,
-// cell-load re-fit) or off during a scene is HELD, not removed; her last device coming off keeps
-// her climax count, cooldowns and arousal reading; the TIRED KNEEL (bleedout 3 s) when an arm
-// binder / yoke / leg restraint / rope bind at phase 4+ comes off. ⚠ Pairs with the matching
-// VRTE_DDZaZ_Equip.pex (TiredKneel).
-// 1.2.9 on 2026-09-14 (the user's four rulings): the Black Soulgem plug is a SHOCK plug again
-// (zad_EffectShockOnFullArousal discharges at full arousal - DD 5.2's own zadEventVibrate does
-// the same; the 100 lane yields to it); the STRUGGLE (Better NPC Support's escape attempts) is
-// told as a short-lived event, its removals folded into one spoken result, the tired kneel at its
-// end; DD's Horny event and the site-graded shock wording live in the Controller (pairs with
-// VRTEDD_Controller.pex of the same date).
-// 1.3.0 on 2026-09-14 — THE PROMPT STATE FILE (the user, 2026-09-13: "this is how we're going to
-// do all our state and worn-device prompts from now on"): PromptState.cpp writes
-// SKSE/Plugins/VRTE_DDZaZ/prompt_state.json on every change (equip, real removal, pushed name,
-// load, the 3 s poll when the text moved); the 12 prompts read it with read_json + the random
-// cache-bust (VRTouchEvents' recipe, VR-verified, report 45) and fall back to the 14 decorators,
-// which stay registered. The release countdown is time-based in the DLL for the file.
-// 1.3.1 on 2026-09-14: the WornDeviceName(actor, slotMask) native for VRTouchEvents' refused-pull
-// line (the real name behind "The Gag"). ⚠ Ships with the matching VRTE_DDZaZ_Native.pex.
-// 1.3.2 on 2026-09-14: THE STRUGGLE CTD - StruggleTick (and DrainPendingOff's struggle fold) read
-// device names while holding g_mtx, and the name lookup takes g_mtx again: std::system_error
-// "resource deadlock would occur" on the first Better NPC Support escape attempt. Plus the
-// dispatcher now sends each Papyrus function its exact Int count: ClimaxPose (2) and
-// RefreshBoundPose (1) had been refused by the VM on every call since 1.2.6. ⚠ Ships with the
-// matching VRTE_DDZaZ_Equip.pex (ClimaxPose ends DD's vibration at the credited climax).
-// 1.3.3 on 2026-09-14, from the independent review of 1.3.2 and the user's rulings: the player is
-// never climax-credited or posed ("Nothing"); every credited climax rests the 100 lane for its
-// cooldown (the early vibration stop let it re-fire on a stale arousal); a FULL escape now reaches
-// its struggle END (PollStates ticks struggle-only actors); the END tells unlocked / taken off /
-// forced apart ("Say she unlocked it" - the key route is read at the start). ⚠ Ships with the
-// matching VRTEDD_Controller.pex (6-field END) and VRTE_DDZaZ_Equip.pex (ClimaxPose guards).
-// 1.3.4 on 2026-09-14, the user in VR: "5 min guard? Where? Why? I never ask that?" - the 300 s
-// full-arousal cooldown (added unasked in 1.2.6, extended in 1.3.3) is GONE; the 100 lane now fires
-// once each time arousal reaches full and re-arms on a real reading below 99, and a credited climax
-// disarms it (the stale pre-climax arousal can no longer fire it). The struggle payloads carry English
-// lists ("the A, the B and the C") plus a capitalised still-on list as END field 7. ⚠ Ships with the
-// matching VRTEDD_Controller.pex (two-sentence END).
-// 1.3.5 on 2026-09-14, the user's VR rulings: the climax pose starts from DD's orgasm SIGNAL (the
-// plain DeviceActorOrgasm mod event, synchronous to C++) so DD's floor clip is held off instead of
-// jumping into the pose; climaxes 1-3 play DD's edged event, the 4th on the Belt Edged kneel through
-// a DD SN OAR submod; the pose lasts exactly the clip DD's replacer picked (read from the behaviour
-// graph) and no lane of ours starts anything on her until it ends. Shock: a plug ragdolls her,
-// piercings kneel her in bleedout. Wrist-cuff equip lines say wrists + front/behind. The claim window
-// is 3.5 s (PPB's equip check). ⚠ Ships with the matching VRTE_DDZaZ_Equip.pex, VRTE_DDZaZ_Native.pex
-// and the OAR config (meshes/.../OpenAnimationReplacer/DD to OAR/DDSN_ClimaxKneel/config.json).
-// 1.3.6 on 2026-09-15, from the independent review of 1.3.5 and the user's answers: tasks queued from
-// event sinks go through TaskRelay (no AddTask inside a sink - a possible lock-order freeze); the DLL
-// tells ClimaxPose when it added zadAnimatingFaction so every exit removes it; the signal poses only a
-// unique name; the kneel only with arms free ("Kneel only if arms free") and the climax payload says
-// whether it will play; belted NPCs stand on climaxes 1-3 (a second config-only OAR submod). ⚠ Ships
-// with VRTE_DDZaZ_Equip.pex (ClimaxPose takes THREE Ints), VRTEDD_Controller.pex (climax field 3, shock
-// wording) and both OAR configs.
-// 1.3.7 on 2026-09-15 (the user: "make sure it's our own variable" / ZaZ and DoM "working along fine with
-// the DD device"): the climax pose marks her with DD SN's OWN faction DDSN_ClimaxPoseFaction (DD SN
-// Database.esp 0x801, rank 4 kneel / 1 standing) instead of the shared vanilla actor value Variable03;
-// ZaZ/DoM arm restraints get the standing clip on every climax (DD NG's belt kneel knew only DD devices).
-// ⚠ Ships with DD SN Database.esp 1.3.7 (the faction), VRTE_DDZaZ_Equip.pex and both OAR configs.
-// 1.3.8 on 2026-09-15, after the first VR session of 1.3.7 (climax pose, signal, relief and the plug-shock
-// ragdoll all seen working): at full arousal the device goes off AGAIN when DD's vibration ran out with no
-// climax and no edge ("Device goes off again"); the blind trip rolls on the game's own walking/running
-// flags instead of a 150-unit travel floor that a slowed or idling NPC never crossed, with a receipt when
-// the watch opens. ⚠ Ships with VRTE_DDZaZ_Equip.pex + VRTE_DDZaZ_Native.pex (NoteVibrateResult).
-// 1.3.9 on 2026-09-15, after the second VR session: a gag or hood going on the NPC who is TALKING cuts her line
-// (SkyrimNet speech/audio signals tracked per speaker); a climax, a trip and a shock are said OUT LOUD by her
-// (DirectNarration) and cut her own line first if she is talking; while the device keeps going off again at
-// full arousal only the first start and the last stop are told. ⚠ Ships with VRTE_DDZaZ_Equip.pex (CutSpeech),
-// VRTE_DDZaZ_Native.pex (IsTalking) and VRTEDD_Controller.pex.
-// 1.3.10 on 2026-09-15, from the independent review of 1.3.9: a reply whose voice is slow to start (13 % take
-// 5 s or more after the text is written) still counts as her talking, so a gag in that gap cuts her; and her
-// last device coming off clears a held vibration stop instead of telling it on her next equip. The AddOn's
-// plug lines (VRTEDD_Narrate) now cut only the NPC who is talking - they call IsTalking (a 1.3.9 native), so
-// that AddOn needs a Database of 1.3.9 or later.
-// 1.3.11 on 2026-09-15, from the user's VR session: a removal now rewrites the prompt state file AT THE UNEQUIP
-// instead of at the drain up to 4.5 s later - a hand pull is narrated by VRTouchEvents the moment our gate says
-// 'done', and her reply was rendering a block that still listed the device (measured 2.97 s / 4.06 s late).
-// The re-assert branch mirrors it. Prompt `0770_vrtedd_worn` is renumbered **0490** so the worn block renders
-// BEFORE SkyrimNet's own `0500_response_format` ("so as to not over ride the way a LLM is supposed to respond").
-// ★ 1.0.0 = THE FIRST PUBLIC RELEASE, as "SkyrimNet Devious Awareness Base" (2026-09-15). The 1.2.x/1.3.x
-// numbering below and in the ReadMe's changelog is this mod's development history under its old name.
+// The SKSE plugin declaration (version, name, author) is generated by add_commonlibsse_plugin in CMakeLists.txt
+// (langfod's commonlib update, 2026-10-23). Its old in-source history:
+    // ⛔ BUMPED 2026-09-03. This said {1,0,0} while the package shipped as
+    // V1.1-beta, and the DLL carries NO VS_FIXEDFILEINFO - so the banner below
+    // is the ONLY version a user or the author can see. Every beta report cited
+    // the wrong build, and "is the new DLL actually loaded?" was unanswerable
+    // on a mod whose entire purpose is collecting SE/AE logs.
+    // 1.2.0 on 2026-09-10: the beta with the removal gate, key capture and the
+    // gag/blindfold enforcement. The banner says "Database" because this DLL
+    // ships in DD SN Database - the AddOn is a separate mod with no DLL.
+    // 1.2.2 on 2026-09-10: device narration moved to the AddOn, the after-state became a
+    // 3-prompt block, and the gate is handed to PPB only with the AddOn loaded.
+    // 1.2.1 on 2026-09-10: the key-test fixes - the undress hold, keyed approvals for the
+    // AddOn key rule, the slot gate, mannequins excluded, refusals logged.
+    // 1.2.3 on 2026-09-13: the observer view, boot grades, hood layers + the Extreme Hood pair,
+    // pony gag + Shibari, DoM restraints; masturbation relay gone (VRTouchEvents'); the three
+    // dead gesture renames dropped; the hand-equip device detail (DeviceFitted) and hand-moved
+    // unclassed plugs left to VRTouchEvents. ⚠ Pairs with VRTouchEvents built 2026-09-13 or later.
+    // 1.2.4 on 2026-09-13: the integration review's fix list - climaxes credited only while a
+    // device runs (D1), nothing done to an unconscious NPC (D3), the scene gate on every effect
+    // and device line + a 15 s post-scene grace (D2/D5), names filed by rendered FormID + the
+    // pair map so the EQUIP gate finally reads a name (D4/D9/D10), quest flags on the inventory
+    // half (D7), the cast-vibration stop edge quiet (D12), residuals cleared on revert (D6), the
+    // pacing event on the hand-plug route (D16), leash collars refused (F2), shock edge with its
+    // sites (D14). ⚠ Ships with the matching VRTE_DDZaZ_Native.pex (NoteDeviceRecord).
+    // 1.2.5 on 2026-09-13 (the first VR session on 1.2.4): DD's off->on re-asserts no longer
+    // narrate as real removals/equips (deferred removals, echo for every class, already-worn =
+    // no change); the shock-marker effect no longer reads as a jolt; the equip gate reads names
+    // from the shipped pair table (VRTE_DDZaZ_Pairs.ini); a woken KO gets her bound-arm pose back.
+    // 1.2.6 on 2026-09-13: the climax POSE (DD's standing clip over its floor clip for climaxes
+    // 1-3, the edged/kneel clip from the 4th, arousal to 50 after), the 100 lane (a vibrating device
+    // at full arousal goes off by itself), and the capitalised-pronoun strings gone from the
+    // Controller's lines (Papyrus's case-insensitive string cache handed back "she").
+    // 1.2.7 on 2026-09-14 (VRTouchEvents' request "PlugRefitEcho" part A): the WHOLE removal is held,
+    // not just its line - DD's off->on re-fit no longer restarts a device's wear clock, writes a false
+    // after-state, or erases her climax count / 100-lane cooldown; the churn echo is retired (it could
+    // only swallow a real removal now); held removals are cleared at a load and never saved.
+    // 1.2.8 on 2026-09-14 (the user: "cell load and gears equipping don't affect our state and
+    // effect"): a device off her body but still in her inventory (a DD strip, outfit re-apply,
+    // cell-load re-fit) or off during a scene is HELD, not removed; her last device coming off keeps
+    // her climax count, cooldowns and arousal reading; the TIRED KNEEL (bleedout 3 s) when an arm
+    // binder / yoke / leg restraint / rope bind at phase 4+ comes off. ⚠ Pairs with the matching
+    // VRTE_DDZaZ_Equip.pex (TiredKneel).
+    // 1.2.9 on 2026-09-14 (the user's four rulings): the Black Soulgem plug is a SHOCK plug again
+    // (zad_EffectShockOnFullArousal discharges at full arousal - DD 5.2's own zadEventVibrate does
+    // the same; the 100 lane yields to it); the STRUGGLE (Better NPC Support's escape attempts) is
+    // told as a short-lived event, its removals folded into one spoken result, the tired kneel at its
+    // end; DD's Horny event and the site-graded shock wording live in the Controller (pairs with
+    // VRTEDD_Controller.pex of the same date).
+    // 1.3.0 on 2026-09-14 — THE PROMPT STATE FILE (the user, 2026-09-13: "this is how we're going to
+    // do all our state and worn-device prompts from now on"): PromptState.cpp writes
+    // SKSE/Plugins/VRTE_DDZaZ/prompt_state.json on every change (equip, real removal, pushed name,
+    // load, the 3 s poll when the text moved); the 12 prompts read it with read_json + the random
+    // cache-bust (VRTouchEvents' recipe, VR-verified, report 45) and fall back to the 14 decorators,
+    // which stay registered. The release countdown is time-based in the DLL for the file.
+    // 1.3.1 on 2026-09-14: the WornDeviceName(actor, slotMask) native for VRTouchEvents' refused-pull
+    // line (the real name behind "The Gag"). ⚠ Ships with the matching VRTE_DDZaZ_Native.pex.
+    // 1.3.2 on 2026-09-14: THE STRUGGLE CTD - StruggleTick (and DrainPendingOff's struggle fold) read
+    // device names while holding g_mtx, and the name lookup takes g_mtx again: std::system_error
+    // "resource deadlock would occur" on the first Better NPC Support escape attempt. Plus the
+    // dispatcher now sends each Papyrus function its exact Int count: ClimaxPose (2) and
+    // RefreshBoundPose (1) had been refused by the VM on every call since 1.2.6. ⚠ Ships with the
+    // matching VRTE_DDZaZ_Equip.pex (ClimaxPose ends DD's vibration at the credited climax).
+    // 1.3.3 on 2026-09-14, from the independent review of 1.3.2 and the user's rulings: the player is
+    // never climax-credited or posed ("Nothing"); every credited climax rests the 100 lane for its
+    // cooldown (the early vibration stop let it re-fire on a stale arousal); a FULL escape now reaches
+    // its struggle END (PollStates ticks struggle-only actors); the END tells unlocked / taken off /
+    // forced apart ("Say she unlocked it" - the key route is read at the start). ⚠ Ships with the
+    // matching VRTEDD_Controller.pex (6-field END) and VRTE_DDZaZ_Equip.pex (ClimaxPose guards).
+    // 1.3.4 on 2026-09-14, the user in VR: "5 min guard? Where? Why? I never ask that?" - the 300 s
+    // full-arousal cooldown (added unasked in 1.2.6, extended in 1.3.3) is GONE; the 100 lane now fires
+    // once each time arousal reaches full and re-arms on a real reading below 99, and a credited climax
+    // disarms it (the stale pre-climax arousal can no longer fire it). The struggle payloads carry English
+    // lists ("the A, the B and the C") plus a capitalised still-on list as END field 7. ⚠ Ships with the
+    // matching VRTEDD_Controller.pex (two-sentence END).
+    // 1.3.5 on 2026-09-14, the user's VR rulings: the climax pose starts from DD's orgasm SIGNAL (the
+    // plain DeviceActorOrgasm mod event, synchronous to C++) so DD's floor clip is held off instead of
+    // jumping into the pose; climaxes 1-3 play DD's edged event, the 4th on the Belt Edged kneel through
+    // a DD SN OAR submod; the pose lasts exactly the clip DD's replacer picked (read from the behaviour
+    // graph) and no lane of ours starts anything on her until it ends. Shock: a plug ragdolls her,
+    // piercings kneel her in bleedout. Wrist-cuff equip lines say wrists + front/behind. The claim window
+    // is 3.5 s (PPB's equip check). ⚠ Ships with the matching VRTE_DDZaZ_Equip.pex, VRTE_DDZaZ_Native.pex
+    // and the OAR config (meshes/.../OpenAnimationReplacer/DD to OAR/DDSN_ClimaxKneel/config.json).
+    // 1.3.6 on 2026-09-15, from the independent review of 1.3.5 and the user's answers: tasks queued from
+    // event sinks go through TaskRelay (no AddTask inside a sink - a possible lock-order freeze); the DLL
+    // tells ClimaxPose when it added zadAnimatingFaction so every exit removes it; the signal poses only a
+    // unique name; the kneel only with arms free ("Kneel only if arms free") and the climax payload says
+    // whether it will play; belted NPCs stand on climaxes 1-3 (a second config-only OAR submod). ⚠ Ships
+    // with VRTE_DDZaZ_Equip.pex (ClimaxPose takes THREE Ints), VRTEDD_Controller.pex (climax field 3, shock
+    // wording) and both OAR configs.
+    // 1.3.7 on 2026-09-15 (the user: "make sure it's our own variable" / ZaZ and DoM "working along fine with
+    // the DD device"): the climax pose marks her with DD SN's OWN faction DDSN_ClimaxPoseFaction (DD SN
+    // Database.esp 0x801, rank 4 kneel / 1 standing) instead of the shared vanilla actor value Variable03;
+    // ZaZ/DoM arm restraints get the standing clip on every climax (DD NG's belt kneel knew only DD devices).
+    // ⚠ Ships with DD SN Database.esp 1.3.7 (the faction), VRTE_DDZaZ_Equip.pex and both OAR configs.
+    // 1.3.8 on 2026-09-15, after the first VR session of 1.3.7 (climax pose, signal, relief and the plug-shock
+    // ragdoll all seen working): at full arousal the device goes off AGAIN when DD's vibration ran out with no
+    // climax and no edge ("Device goes off again"); the blind trip rolls on the game's own walking/running
+    // flags instead of a 150-unit travel floor that a slowed or idling NPC never crossed, with a receipt when
+    // the watch opens. ⚠ Ships with VRTE_DDZaZ_Equip.pex + VRTE_DDZaZ_Native.pex (NoteVibrateResult).
+    // 1.3.9 on 2026-09-15, after the second VR session: a gag or hood going on the NPC who is TALKING cuts her line
+    // (SkyrimNet speech/audio signals tracked per speaker); a climax, a trip and a shock are said OUT LOUD by her
+    // (DirectNarration) and cut her own line first if she is talking; while the device keeps going off again at
+    // full arousal only the first start and the last stop are told. ⚠ Ships with VRTE_DDZaZ_Equip.pex (CutSpeech),
+    // VRTE_DDZaZ_Native.pex (IsTalking) and VRTEDD_Controller.pex.
+    // 1.3.10 on 2026-09-15, from the independent review of 1.3.9: a reply whose voice is slow to start (13 % take
+    // 5 s or more after the text is written) still counts as her talking, so a gag in that gap cuts her; and her
+    // last device coming off clears a held vibration stop instead of telling it on her next equip. The AddOn's
+    // plug lines (VRTEDD_Narrate) now cut only the NPC who is talking - they call IsTalking (a 1.3.9 native), so
+    // that AddOn needs a Database of 1.3.9 or later.
+    // 1.3.11 on 2026-09-15, from the user's VR session: a removal now rewrites the prompt state file AT THE UNEQUIP
+    // instead of at the drain up to 4.5 s later - a hand pull is narrated by VRTouchEvents the moment our gate says
+    // 'done', and her reply was rendering a block that still listed the device (measured 2.97 s / 4.06 s late).
+    // The re-assert branch mirrors it. Prompt `0770_vrtedd_worn` is renumbered **0490** so the worn block renders
+    // BEFORE SkyrimNet's own `0500_response_format` ("so as to not over ride the way a LLM is supposed to respond").
+    // ★ 1.0.0 = THE FIRST PUBLIC RELEASE, as "SkyrimNet Devious Awareness Base" (2026-09-15). The 1.2.x/1.3.x
+    // numbering below and in the ReadMe's changelog is this mod's development history under its old name.
+    // .Version              = { 1, 2, 0 },      // ★ 1.2.0 = THE PUBLIC RELEASE of builds 1.2.7-1.3.1 (2026-11-01, the user: "V1.2.0 is good"). 1.1.9 (build 1.2.9, 2026-10-31): the skin marks. 1.1.8 (build 1.2.8): out cold read from SBKO / VRTE's factions; a DD device in a pack counts as carried
+    // .Name                 = "VRTE_DDZaZ",
+    // .Author               = "Telord",         // 1.2.0: the user's public name ("Telord is better"), not the Windows user name
+    // .StructCompatibility  = SKSE::StructCompatibility::Independent,
+    // .RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary
 
 
 static void InitLogging()
@@ -193,7 +201,11 @@ namespace
         // ★ 4 SINCE 2026-09-10 - and no new slot. BlockedBy now also answers the SLOT GATE
         // (a worn device already holding one of the newcomer biped slots), so the PPB release
         // refusal covers a second gag on a gagged mouth without a line of PPB changing.
-        std::uint32_t GetBuildNumber() override { return 4; }
+        // ★ 5 SINCE 2026-09-26 - no new slot either: RemovalStateOf / BlockedBy now also answer for VR Chains & Devices'
+        // own shackles (locked by record, one Chain Key).
+        // ★ 6 SINCE 2026-09-27 (pre-ship review 71 H4) - no new slot: RemovalStateOf / BlockedBy now also refuse a ZaZ lock
+        //   (zbfWornLockable / zbfWornScrewed without zad_Lockable) unless a skeleton key or an Open Lock spell opens it.
+        std::uint32_t GetBuildNumber() override { return 6; }
 
         const char* BlockedBy(std::uint32_t actorFid, std::uint32_t deviceFid) override
         {
@@ -384,16 +396,24 @@ static void OnSKSEMessage(SKSE::MessagingInterface::Message* msg)
         break;
 
     case SKSE::MessagingInterface::kNewGame:
+        // ⚠ BEFORE RegisterDecorators below - that dispatch is presence-guarded now, and a
+        // "class absent" answer taken during a load storm must not outlive the load (report 54 s8.1).
+        VmCall::ClearCache();
         DeviceEquip::Reset();
         PromptState::Reset();
         DeviceEquip::RegisterDecorators();
+        WornDevices::NoteGameLoaded();            // 1.2.9: the skin marks' settle (nothing to settle in a new game - harmless)
         break;
 
     // Decorators do not survive a session and this AddOn has no quest script,
     // so re-register every time a game comes up.
     case SKSE::MessagingInterface::kPostLoadGame:
+        // ⚠ BEFORE RegisterDecorators - and this is also what lets a player who INSTALLS the
+        // missing AddOn scripts get narration back by loading a save, with no restart.
+        VmCall::ClearCache();
         DeviceEquip::RegisterDecorators();
-        PromptState::RequestRefresh("load");   // 1.3.0: the co-save's wear records are in - publish them
+        PromptState::RequestRefreshAll("load");   // 1.3.0: the co-save's wear records are in - publish them (1.2.7: every loaded NPC)
+        WornDevices::NoteGameLoaded();            // 1.2.9 review fix 3: the skin marks' 5 s settle counts from the END of the load
         break;
 
     default:
@@ -593,6 +613,15 @@ static void Papyrus_LogLine(RE::StaticFunctionTag*, RE::BSFixedString line)
     logger::info("{}", line.c_str());
 }
 
+// ★ build 1.2.9: the skin marks' helper (VRTE_DDZaZ_Marks.Apply) reports what it did with each mark the DLL sent it -
+// see WornDevices::NoteMarkResult. Called only by that helper.
+static void Papyrus_NoteMarkResult(RE::StaticFunctionTag*, std::int32_t actorId, std::int32_t site, std::int32_t stage,
+                                   float alpha, std::int32_t result, RE::BSFixedString node)
+{
+    WornDevices::NoteMarkResult(static_cast<std::uint32_t>(actorId), static_cast<int>(site), static_cast<int>(stage), alpha,
+                                static_cast<int>(result), node.c_str());
+}
+
 static bool RegisterPapyrus(RE::BSScript::IVirtualMachine* vm)
 {
     vm->RegisterFunction("SetScenePaused", "VRTE_DDZaZ_Native", Papyrus_SetScenePaused);
@@ -619,6 +648,7 @@ static bool RegisterPapyrus(RE::BSScript::IVirtualMachine* vm)
     vm->RegisterFunction("LogLine",          "VRTE_DDZaZ_Native", Papyrus_LogLine);
     vm->RegisterFunction("AftermathState",   "VRTE_DDZaZ_Native", Papyrus_AftermathState);
     vm->RegisterFunction("AftermathVisible", "VRTE_DDZaZ_Native", Papyrus_AftermathVisible);
+    vm->RegisterFunction("NoteMarkResult",   "VRTE_DDZaZ_Native", Papyrus_NoteMarkResult);   // 1.2.9: the skin marks
     logger::info("Registered Papyrus natives: SetScenePaused, IsRestrained, "
                  "RestraintName, WornDeviceReport.");
     return true;
@@ -627,11 +657,101 @@ static bool RegisterPapyrus(RE::BSScript::IVirtualMachine* vm)
 SKSEPluginLoad(const SKSE::LoadInterface* skse)
 {
     InitLogging();
-
     const auto plugin{ SKSE::PluginDeclaration::GetSingleton() };
     const auto version{ plugin->GetVersion() };
+
     logger::info("==================================================");
-    logger::info("SkyrimNet Devious Awareness Base {} loaded.", version);
+    // ★ The banner carries the PUBLIC release version first, because that is what a player's
+// crash log shows and what report 54 s2 had to recover by hand (fingerprinting four RVAs
+// against 33 local builds, because this DLL has no version resource). The internal build
+// number follows it for the handovers. The packer asserts the leading version == the release.
+    // build 1.1.9 (2026-09-24): prompt_state.json is always UTF-8 - a cp1252 device name ("Vör") made
+    // SkyrimNet reject the whole file (PromptState.cpp JsonEscape). ⚠ Re-released under the SAME public
+    // version v1.0.1 (the user's call) - build 1.1.8 and build 1.1.9 both say "v1.0.1", so the BUILD
+    // number in this line is the only thing in a player's log that tells them apart. Never drop it.
+    // build 1.2.0 (2026-09-26): VR Chains & Devices' own shackles and collars are devices in the library - locked by
+    // record, one Chain Key (VRChain.esp 0x85C), picked or forced by an NPC, chafing like any strap (VRCD handover 70).
+    // build 1.2.1 (2026-09-26, VRCD h70 §1b): DD's skeleton keys open VRCD's shackles too; VRCD's three rope bindings are
+    // rows (untied by hand); a locked VRCD shackle taken off a live NPC through a menu without a key goes back on her.
+    // build 1.2.2 (2026-09-27, VRCD pre-ship review 71 + the user's five answers): a ZaZ lock needs a skeleton key by hand
+    // (H4, gate build 6); VRCD's ropes count as bound arms (H5); VRCD's devices get their detail at a hand equip (M9); a
+    // VRCD shackle locked on the PLAYER needs the key too - off with it, straight back on without (decision 1).
+    // build 1.2.3 (2026-09-29, VRCD handover 75): one test export, VRTEDD_DebugAgeWear - the AddOn's `ddab` console test makes her
+    // devices read as N hours older (her own wear stamps, never the world clock) to check the strain ladder. Nothing else changed.
+    // build 1.2.4 (2026-09-30, VRCD handover 75 §8, the user after the first console test): the worn-device list has NO cap -
+    // the wearer is told every device she wears, an observer every device that is visible. The six-line ceiling folded the
+    // lowest strain rank into "and N more piece(s)", and that was always the plug.
+    // build 1.2.5 (2026-09-30, VRCD handover 80): VRCD's shackles and ropes are PAIRS like a DD device - a slot-less carried half
+    // + the worn half. The own-device table carries both; export VRTEDD_OwnPair; the equip gate judges a carried half as its worn half.
+    // build 1.2.6 (2026-10-23, VRCD handover 84, the user: "healing spell and potion help with that recovey, bringing the recovery
+    // time down"): a healing SPELL from anyone or a healing POTION she drinks takes `[aftermath] heal` (0.5) of what is left of her
+    // after-state away (phase 5's reperfusion runs its course); her after-state line says so as fact and sensation, and one
+    // persistent "heal" effect event goes to the Controller (pairs with VRTEDD_Controller.pex of the same date). Food is not a heal.
+    // (The review round before the first deploy: Gift by Hand VR's potion-on-the-head = a potion FROM THE PLAYER, one heal per
+    // potion; a heal during the removal hold waits for it; a drunk potion is also matched by its equip; phase 5 names the
+    // deficit; a heal never moves a stage backwards.)
+    // build 1.2.7 (2026-10-29, VRCD handover 86 §3, the user: "it is a go, build it. Yes, only close one. No, we will test and
+    // see if that is even needed"): a user on SE had a 44-132 ms hitch every 3 s with 31 tracked NPCs - the poll rebuilt every
+    // entry of the prompt state file in one SKSE task. Now an entry is rebuilt only when an event marks her, her text comes due
+    // (wear band, strain / damp phase, after-state third, release step), a cheap signal moves (dead, vibrating, renamed) or she
+    // loads; only LOADED NPCs are rebuilt; at most `[performance] npcsperframe` (2) per frame, the next batch queued by our own
+    // runner thread after the last one ran. Both views in one armour walk; unchanged class names are no longer re-logged; a
+    // [PERF] line once a minute; `[performance] selfcheck = 1` rebuilds the skipped NPCs too and logs any stale entry. No
+    // periodic full rebuild (the user: test first).
+    // build 1.2.7b (2026-10-30): one test export, VRTEDD_DebugSelfCheck - the AddOn's `ddabf` console test turns the
+    // self-check on for its run and back off at the end. Nothing else changed.
+    // build 1.2.8 (2026-10-31, the user after the first `ddabf` run: "yes, build the three fixes as 1.2.8"): (1) OUT COLD is
+    // read from what the knock-out mods publish - SimpleBleedoutKO's SBKO_StateFaction rank 10, VRTouchEvents' KO rank 5 -
+    // plus the engine's unconscious / bleedout states (IsOutCold, the five D3 sites; the engine's life-state field alone
+    // missed Papyrus SetUnconscious in VR); both edges logged with the raw life state; test export VRTEDD_DebugOutCold.
+    // (2) A DD device in her PACK counts for DDSN_Carrying (its inventory half carries only zad_InventoryDevice - no DD
+    // spare had ever counted since 09-16). (3) The ddabf test's self-check verdict counts real STALE lines (AddOn side).
+    // build 1.2.9 (2026-10-31, the user 10-29 / 10-30 / 10-31: "Skin mark under the cuff/choker, with the opacity depending on the
+    // lenght the device was worn. Healing ... including the skin mark too" · "12h per phase is right" · Collygon - Battle Wounds as
+    // an optional dependency): THE SKIN MARKS - a real removal that left an after-state leaves a RaceMenu overlay where the device
+    // pressed (neck: collars · lip corners: ZaZ gags only · upper arms: arm binders / yokes · wrists / ankles: cuffs, shackles, rope
+    // ties - SimpleBleedoutKO's bands, DEV copies), look C, strength by wear time, life 12 game h per pain phase past the first,
+    // fading by thirds, shortened by every heal; co-saved, reconciled per actor after a load. Painted through the new
+    // VRTE_DDZaZ_Marks.pex (RaceMenu's NiOverride) from the 3 s poll's task; a quiet poll dispatches nothing. INI [marks]; native
+    // NoteMarkResult (ships with the matching VRTE_DDZaZ_Native.pex); test exports VRTEDD_DebugMarks / VRTEDD_DebugAgeMarks.
+    // (The independent review, same day - marks that could stay on the skin for ever: the helper answers "wait" instead of
+    // "nothing there" when she lost her 3D; alpha / clear act on EVERY slot of the band holding our texture; our slot is found
+    // by its FILE NAME; one repaint per mark life; a missing band is never retried; the post-load settle counts from
+    // kPostLoadGame.)
+    // build 1.2.9b (2026-11-01, the user's first ddabf run on 1.2.9 - 103 PASS / 7 FAIL, "No skin mark"): (A) DDSN_Carrying no longer
+    // counts the inventory half of a device she WEARS (DD leaves it unflagged on NPCs - the pair table decides now; a 1.2.8
+    // regression), and logs the item when Carrying turns on; (B) test export VRTEDD_DebugWornHalfOf (the test frees a device DD
+    // could not unlock); (D) test export VRTEDD_DebugMarksLook - the ddabf look test (full look C, a body refresh, the plain path).
+    // build 1.2.9c (2026-11-01, the user's ddabf on 1.2.9b, Heidi - 146 PASS / 9 FAIL; the look test: at full look C the neck,
+    // wrist, ankle and arm bruises SHOWED, "Nothing on the lip"; at their normal ~0.24 nothing): (1) THE WORN WALK - one inventory
+    // pass + her rendered biped, each item once (WornWalk.h); the old 32 GetWornArmor(slot) calls shadowed a device sharing a slot
+    // and missed one DD left unflagged, so Heidi's collar, arm cuffs and belt were never seen. (2) NO LIP MARKS ("Drop the lip
+    // marks"). (3) The look hook takes an alpha - the ddabf strength ladder 0.50 / 0.40 / 0.30 / 0.20 ("Strength ladder test").
+    // build 1.2.9d (2026-11-01, the user's ddabf on 1.2.9c, Sofia - 130 PASS / 2 FAIL; his ladder: "under 30% was not visible"; the
+    // Battle Wounds author: "As long as proper credit is given, I don't mind at all"): (1) the neck and upper-arm art SHIPS IN DDAB
+    // (DDAB_Neck_Strangled_*, DDAB_UpperArm_L/R_*, credited) - every mark path is DDAB's own, no slavetats path, no SlaveTats guard;
+    // marks an older build painted with Collygon's file are cleared by their own path and painted again at the next load. (2) THE
+    // FLOOR - a mark is never shown under [marks] floor (0.30): wear raises it toward [marks] alpha, the thirds fade it back to the
+    // floor, then it is cleared; minstrength is retired. (3) The self-check does not call a rebuild inside an equip's 2-s churn STALE.
+    // build 1.2.9e (2026-11-01, two reviews of 1.2.9d - never deployed): the migration's old path is forgotten only when the helper
+    // ANSWERED its clear (an unsent / lost / no-3D call or a save landing first stranded it), that clear is always sent, a save
+    // record with no texture path is dropped, a cleared record is dropped by the next poll (one place), the credit names the
+    // Battle Wounds author AltNameByeee.
+    // build 1.2.9f (2026-11-01, the user's ddabf on 1.2.9e, Heidi - 131 PASS / 3 FAIL, none in the marks: "the big one is the mark
+    // again, barely visible. Make it 100% when full, 75% for less, 50% and that 30% for barely used."): THE LADDER - a mark's
+    // strength is one of four steps by its wear share ([marks] strengths = 0.30, 0.50, 0.75, 1.00; the first is the floor, the last
+    // full); [marks] alpha and floor are retired; the thirds fade as before (its step, halfway to the floor, the floor); an older
+    // build's mark keeps its saved strength (lifted to the floor). The test line carries steps=.
+    // build 1.2.9g (2026-11-01, the user's ddabf on 1.2.9f, Sofia - 145 PASS / 3 FAIL; the marks all PASS, "Even 100% is quite
+    // light. But it's good."): a garment taken OFF read as still worn until a later rebuild - the worn walk's biped half (1.2.9c)
+    // took the still-rendered, still-carried item back in. The biped half is for DEVICES only now (WornWalk.h); ordinary clothing
+    // is its inventory worn flag alone, as before 1.2.9c.
+    // build 1.3.0 (2026-11-01, the user's release decisions: "Yes, include it" - the AE 1.7.99 rebuild - and "Release now"): the
+    // 1.2.9g source on MinLL/CommonLibVR 4.39.5 (MIT) instead of CommonLibVR 4.14.0 - one DLL for SE 1.5.97, AE 1.6.x incl. 1.7.99
+    // (the SKSE 2.3.0 AddressLibraryV5 flag) and VR. 4.14.0 took AE 1.7.x for SE and stopped at "failed to open address library file".
+    // build 1.3.1 (2026-11-01, the V1.2.0 release, the user: "V1.2.0 is good" / "Telord is better"): 1.3.0 with the public version
+    // 1.2.0 and the SKSE author "Telord" - no other change.
+    logger::info("SkyrimNet Devious Awareness Base v{} loaded. (build 1.3.1)", version);
     logger::info(" Running on Skyrim v{}", REL::Module::get().version().string());
     logger::info("Standalone plugin — does not modify VRTouchEvents or PPB.");
     logger::info("==================================================");

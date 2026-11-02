@@ -2,6 +2,8 @@
 #include "DeviceEquip.h"
 #include "WornDevices.h"
 #include "TaskRelay.h"   // 1.3.6: every task queued from a sink path goes through the relay
+#include "VmCall.h"      // 1.1.8: a static call into a class that is NOT INSTALLED is a CTD (report 54)
+#include "WornWalk.h"    // 1.2.9c: the worn walk (both ForEachWorn copies)
 
 #include <atomic>
 #include <cstdio>
@@ -284,10 +286,11 @@ bool SceneOnNow()
 // PPB has seen the piece really worn, and it carries the held half's REAL name and PPB's lock read
 // of both halves - neither of which the sink has at that moment (the rendered half is nameless).
 // ⚠ A static call on the main thread, the NarrateDeviceChange pattern (no listener to lose on load).
-void QueueFitted(std::uint32_t actorFid, std::string heldName, std::uint32_t slotMask, bool locked)
+void QueueFitted(std::uint32_t actorFid, std::string heldName, std::uint32_t slotMask, bool locked,
+                 int force)
 {
     if (!actorFid || actorFid == 0x14 || !slotMask) return;
-    TaskRelay::Add([actorFid, heldName = std::move(heldName), slotMask, locked]() {   // 1.3.6: called from GestureSink
+    TaskRelay::Add([actorFid, heldName = std::move(heldName), slotMask, locked, force]() {   // 1.3.6: called from GestureSink
         auto* af = RE::TESForm::LookupByID(actorFid);
         auto* a  = af ? af->As<RE::Actor>() : nullptr;
         if (!a || a->IsDead() || a->IsDisabled()) return;
@@ -296,22 +299,19 @@ void QueueFitted(std::uint32_t actorFid, std::string heldName, std::uint32_t slo
             return;
         }
         std::string label, detail, seen;
-        if (!WornDevices::FittedLines(a, slotMask, heldName.c_str(), locked, label, detail, seen)) {
+        if (!WornDevices::FittedLines(a, slotMask, heldName.c_str(), locked, force, label, detail, seen)) {
             logger::info("[FITTED] 0x{:08X} '{}' slot {} - nothing to add (no covered device there, "
                          "a plug, or an unmapped class)", actorFid, heldName, slotMask);
             return;
         }
         logger::info("[FITTED] 0x{:08X} '{}': {} | seen: {}", actorFid, label, detail,
                      seen.empty() ? "(not visible - no onlooker line)" : seen);
-        auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-        if (!vm) return;
-        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-        auto* args = RE::MakeFunctionArguments(static_cast<std::int32_t>(actorFid),
-                                               RE::BSFixedString(label.c_str()),
-                                               RE::BSFixedString(detail.c_str()),
-                                               RE::BSFixedString(seen.c_str()));
-        vm->DispatchStaticCall("VRTEDD_Narrate", "DeviceFitted", args, cb);
-        delete args;
+        VmCall::StaticIfPresent("VRTEDD_Narrate", "DeviceFitted",
+            RE::MakeFunctionArguments(static_cast<std::int32_t>(actorFid),
+                                      RE::BSFixedString(label.c_str()),
+                                      RE::BSFixedString(detail.c_str()),
+                                      RE::BSFixedString(seen.c_str())),
+            "the device-fitted line stays OFF");
     });
 }
 
@@ -430,12 +430,21 @@ public:
             const bool ddEvent = _stricmp(name, "PPB_GestureDeviceEquipped") == 0;
             const auto f = SplitBar(std::string(ev->strArg.c_str()));
             const std::uint32_t afid = ev->sender ? ev->sender->GetFormID() : 0u;
+            // ★ 2026-09-19 - THE FORCE GRADE, read at last. It is the LAST field of both payloads
+            // (0 gentle / 1 firm / 2 forced, from the gesture's peak press depth). An older PPB
+            // sends the payload one field shorter, so a missing field reads as UNKNOWN and says
+            // nothing - never as 0, which would call every old-PPB equip "gentle".
+            const auto grade = [&f](std::size_t i) { return f.size() > i ? std::atoi(f[i].c_str()) : -1; };
             if (ddEvent && f.size() > 5)
                 QueueFitted(afid, f[0], static_cast<std::uint32_t>(std::strtoul(f[5].c_str(), nullptr, 10)),
-                            f[2] == "1");
-            else if (!ddEvent && f.size() > 3 && f[3] == "0")
+                            f[2] == "1", grade(6));
+            // ★ 2026-09-27 (pre-ship review 71 M9): no longer only for <ordinary> == 0. PPB tells a device from clothing by
+            //    keyword PREFIX (zad/zbf/DOM), so VR Chains & Devices' own shackles and ropes - covered by RECORD, no such
+            //    keyword by rule - arrive as ordinary=1 and never got their device detail at the equip moment. FittedLines
+            //    already returns false for anything the Base does not cover, so plain clothing still says nothing.
+            else if (!ddEvent && f.size() > 3)
                 QueueFitted(afid, f[0], static_cast<std::uint32_t>(std::strtoul(f[1].c_str(), nullptr, 10)),
-                            false);
+                            false, grade(2));
         }
 
         // -- THE UNDRESS HOLD (2026-09-10) ----------------------------------------------
@@ -472,14 +481,11 @@ public:
                                  afid, rend, invFid, key, needed);
                     {   // 1.3.6: inside GestureSink::ProcessEvent - through the relay (TaskRelay.h)
                         TaskRelay::Add([afid, invFid, key, needed]() {
-                            auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-                            if (!vm) return;
-                            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-                            auto* args = RE::MakeFunctionArguments(
-                                static_cast<std::int32_t>(afid), static_cast<std::int32_t>(invFid),
-                                static_cast<std::int32_t>(key), static_cast<std::int32_t>(needed));
-                            vm->DispatchStaticCall("VRTEDD_Keys", "ConsumeAfterUnlock", args, cb);
-                            delete args;
+                            VmCall::StaticIfPresent("VRTEDD_Keys", "ConsumeAfterUnlock",
+                                RE::MakeFunctionArguments(
+                                    static_cast<std::int32_t>(afid), static_cast<std::int32_t>(invFid),
+                                    static_cast<std::int32_t>(key), static_cast<std::int32_t>(needed)),
+                                "the key is not consumed here (DD's own unlock still runs)");
                         });
                     }
                 }
@@ -664,15 +670,17 @@ std::string LowerOf(const char* s)
 // Every ARMOR she is wearing, one call. DD's rendered half is in here, which is
 // the half that carries the class keywords (report 23 §30). `fn` returns false
 // to stop early.
+// ★ build 1.2.9c: WornWalk::Collect (WornWalk.h) - the SAME walk as WornDevices.cpp's: her inventory's worn armour + her rendered
+// biped, each ARMO once, head-to-feet, no slot-less inventory half, never her skin. The old 32 GetWornArmor(slot) calls shadowed a
+// device sharing a slot and missed one DD left unflagged (Heidi, 11-01).
 template <class F>
 void ForEachWorn(RE::Actor* a, F&& fn)
 {
     if (!a) return;
-    for (int b = 0; b < 32; ++b) {
-        auto* w = a->GetWornArmor(
-            static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << b));
-        if (w && !fn(w)) return;
-    }
+    std::vector<RE::TESObjectARMO*> worn;
+    WornWalk::Collect(a, worn);
+    for (auto* w : worn)
+        if (!fn(w)) return;
 }
 
 // ⚠ `Actor::WornHasKeyword` is PAPYRUS-ONLY - there is no such member in
@@ -751,6 +759,10 @@ bool MatchesRule(RE::Actor* a, const RestraintRule& r, std::string* outName)
 bool ActorRestrained(RE::Actor* a, int cat, std::string* outName)
 {
     if (!a || cat < 0 || cat >= kCatCount) return false;
+    // ★ 2026-09-27 (pre-ship review 71 H5): VR Chains & Devices' own rope bindings bind the arms by RECORD, not by keyword
+    //    - the worn line said "crossed behind the back" while this registry, DDSN_BoundHands, the 0780 block and the AddOn's
+    //    hand rules all read her hands as free. The own-device table answers first.
+    if (cat == kCatArms && WornDevices::WearsOwnHandsBinder(a)) return true;
     for (int i = 0; i < 24 && kBuiltinKw[cat][i]; ++i) {
         const char* kw = kBuiltinKw[cat][i];
         // ⛔ THE BALL FAMILY (2026-08-29). Nine ZaZ GENITAL devices carry
@@ -990,6 +1002,31 @@ std::string RestraintName(RE::Actor* a, int cat)
     return nm;
 }
 
+// ★ build 1.2.7 (the review of the change-driven refresh): the one part of the restraint registry that can change with
+// NO equip - an INI rule naming a SPELL she carries or a MAGIC EFFECT running on her (MatchesRule's second half). One
+// bit per category. The prompt state reads it every poll as a signal, so a paralysis or a gag spell rebuilds her entry
+// the way the old 3 s rebuild did. Worn-armour rules are NOT read here - every equip already marks her.
+std::uint32_t EffectRuleBits(RE::Actor* a)
+{
+    if (!a) return 0;
+    if (!g_rulesLoaded) ::LoadRestraintIni();
+    std::uint32_t bits = 0;
+    for (int cat = 0; cat < kCatCount; ++cat) {
+        for (const auto& r : g_rules[cat]) {
+            if (!r.formId) continue;
+            auto* f = RE::TESForm::LookupByID(r.formId);
+            if (!f) continue;
+            bool on = false;
+            if (auto* sp = f->As<RE::SpellItem>())
+                on = a->HasSpell(sp);
+            else if (auto* mg = f->As<RE::EffectSetting>())
+                on = a->AsMagicTarget() && a->AsMagicTarget()->HasMagicEffect(mg);
+            if (on) { bits |= 1u << cat; break; }
+        }
+    }
+    return bits;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SkyrimNet decorators.
 //
@@ -1007,12 +1044,11 @@ std::string RestraintName(RE::Actor* a, int cat)
 // ─────────────────────────────────────────────────────────────────────────────
 void RegisterDecorators()
 {
-    auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-    if (!vm) return;
-    RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-    auto* args = RE::MakeFunctionArguments();
-    vm->DispatchStaticCall("VRTE_DDZaZ_Decorators", "Register", args, cb);
-    delete args;
+    // Guarded for symmetry (report 54 s5): this class ships in the SAME package, so an
+    // absence means a broken install - which should be a log line, not a dead process.
+    if (!VmCall::StaticIfPresent("VRTE_DDZaZ_Decorators", "Register", RE::MakeFunctionArguments(),
+                                 "the SkyrimNet gag/worn decorators are NOT registered"))
+        return;
     logger::info("[SKYRIMNET] dispatched VRTE_DDZaZ_Decorators.Register "
                  "(gag awareness; the script logs whether SkyrimNet accepted it)");
 }
@@ -1067,6 +1103,11 @@ void Install()
 
     g_armed.store(true, std::memory_order_relaxed);
     if (auto* src = SKSE::GetModCallbackEventSource()) src->AddEventSink(&g_gestureSink);
+    // ⚠ 1.1.8 (report 54): this proves the ESP is LOADED, not that the AddOn's SCRIPTS were
+    // installed with it - AddOn package V1.1-beta shipped the ESP with no VRTEDD_Narrate.pex.
+    // Arming stays on the ESP (gating it on a script would risk never arming: see the comment
+    // above about kPostPostLoad answering "absent"). Every dispatch into the AddOn's classes is
+    // presence-proven at the call instead - VmCall.h - and says so once if a class is missing.
     logger::info("[DDZaZ] AddOn present - gesture bridge armed: PPB_Gesture* -> VRTE_DDZaZ_* "
                  "translation and gesture claims (masturbation is VRTE's since 2026-09-13). The GESTURES "
                  "themselves are PPB's (PPB/src/DeviceGesture.cpp + PPB_DeviceEquip.psc) "
@@ -1143,13 +1184,14 @@ void NarrateDeviceChange(std::uint32_t actorFid, bool plug, bool on, const char*
     const char* fn     = plug ? (on ? "PlugInserted" : "PlugRemoved") : (on ? "DeviceOn" : "DeviceOff");
     std::string p(payload);
     TaskRelay::Add([actorFid, fn, p, choked]() {   // 1.3.6: reached from the equip sink - see TaskRelay.h
-        auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-        if (!vm) return;
-        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
-        auto* args = RE::MakeFunctionArguments(static_cast<std::int32_t>(actorFid),
-                                               RE::BSFixedString(p.c_str()), static_cast<bool>(choked));
-        vm->DispatchStaticCall("VRTEDD_Narrate", fn, args, cb);
-        delete args;
+        // ⛔ THE CRASH OF report 54. This fires on EVERY device change, for everyone, with no PPB
+        // and no VR needed - which is why an SSE user died 38 s into a save load. The ESP gate
+        // above proves 'DD SN AddOn.esp' is loaded; it does NOT prove VRTEDD_Narrate.pex was
+        // installed with it, and one shipped AddOn beta had the ESP without the script.
+        VmCall::StaticIfPresent("VRTEDD_Narrate", fn,
+            RE::MakeFunctionArguments(static_cast<std::int32_t>(actorFid),
+                                      RE::BSFixedString(p.c_str()), static_cast<bool>(choked)),
+            "the device narration line stays OFF");
     });
 }
 

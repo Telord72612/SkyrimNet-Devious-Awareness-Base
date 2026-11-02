@@ -1,0 +1,55 @@
+{#
+  VRTE DD/ZaZ Database - WHAT THE PLAYER IS WEARING, as anyone in the room can see.
+                                                            (2026-09-19)
+
+  ── WHY THIS EXISTS ────────────────────────────────────────────────────────
+  Nothing ever told an NPC what the PLAYER had on. PromptEntry returns false on
+  0x14 by construction, so no block could describe it, and the gap was measured
+  on 2026-09-19 at 20:22: Carmella locked copper wrist cuffs onto the player
+  through our own PutDeviceOn action, the player asked three times to have them
+  taken off, and she answered that they were already off. Her ACTION MENU listed
+  the cuffs correctly the whole time (the published options file carried
+  "[Telord: {Copper Wrist Cuffs Front (force: low chance)}]"), but her CONTEXT
+  never mentioned them, so the model was being consistent with what it had been
+  told. A menu is not knowledge.
+
+  ── WHERE THE TEXT COMES FROM ──────────────────────────────────────────────
+  VRTE_DDZaZ.dll writes a top-level "player" object into
+  Data/SKSE/Plugins/VRTE_DDZaZ/prompt_state.json - deliberately OUTSIDE "npcs",
+  because that array is walked by uuid and drives the state factions, and a
+  player row there would make the player eligible for device ACTIONS.
+  read_json re-reads on the file's mtime and the random argument defeats
+  SkyrimNet's 55 s callback cache (VRTouchEvents' recipe, VR-verified, report 45).
+
+  ── VISIBLE ONLY, AND THAT IS THE WHOLE DESIGN ─────────────────────────────
+  The DLL sends the OBSERVER view (Report(pc, true)), the same filter 0950 uses
+  on an NPC: what could be SEEN. A plug under the player's clothes stays the
+  player's own business, exactly as it would for an NPC wearing one. If the key
+  is absent - nothing worn, or nothing visible - no key is written at all and
+  this block renders nothing.
+
+  ⚠ Guarded with isString, never `!= ""` alone: an empty decorator result arrives
+    as an empty JSON object `{}`, and `{} != ""` is TRUE (report 23 s32).
+
+  ⚠ Renders in EVERY mode, thoughts included (the user, 2026-09-19: "thoughts
+    too"). An NPC who can see cuffs on the player can also privately notice them
+    and raise it unprompted; suppressing it in thoughts would have her think as
+    though the person in front of her had nothing on their wrists.
+
+  ⚠ NO PRONOUNS for the player anywhere in this block - the player's are not
+    ours to assume. The name carries every reference.
+
+  ⚠ ENFORCE, DO NOT NEGATE (the standing rule for this folder): every line below
+    states what IS on the body and what is plainly in view.
+#}
+{% if exists("npc") and existsIn(npc, "UUID") and not is_player(npc.UUID) %}{# ★ 2026-09-27 (review 71 M17): this block tells an NPC what the player wears - when the player IS the speaker (SkyrimNet's player_dialogue transform) it would describe them to themselves #}
+{% set _ps = read_json("VRTE_DDZaZ/prompt_state", random * 10000 + random * 100 + random) %}
+{% if isObject(_ps) and existsIn(_ps, "player") %}
+{% if isString(_ps.player.worn_visible) and _ps.player.worn_visible != "" %}
+**WHAT {{ _ps.player.name }} IS WEARING, IN PLAIN VIEW.** This is locked on {{ _ps.player.name }}'s body right now and is as plain to see as a drawn weapon:
+
+{{ _ps.player.worn_visible }}
+Treat it as present, physical fact about the person {{ decnpc(npc.UUID).name }} is dealing with. It is there in every exchange: it shapes what {{ _ps.player.name }} can do with their hands, how they hold themselves, and what a reasonable person in the room would remark on. Let it reach {{ decnpc(npc.UUID).name }}'s words where it would naturally come up, and let it inform what {{ decnpc(npc.UUID).name }} believes is true of {{ _ps.player.name }}'s body while it stays on.
+{% endif %}
+{% endif %}
+{% endif %}

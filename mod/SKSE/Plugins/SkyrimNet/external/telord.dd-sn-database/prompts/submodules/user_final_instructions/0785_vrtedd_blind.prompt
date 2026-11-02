@@ -77,6 +77,7 @@
 {% if not (isString(_vd_blind) and _vd_blind != "") %}{% set _vd_blind = "a blindfold" %}{% endif %}
 {% set _p = "he" %}{% set _pp = "his" %}{% set _po = "him" %}
 {% if decnpc(npc.UUID).isFemale %}{% set _p = "she" %}{% set _pp = "her" %}{% set _po = "her" %}{% endif %}
+{% if is_player(npc.UUID) %}{% set _p = decnpc(npc.UUID).name %}{% set _pp = _p + "'s" %}{% set _po = _p %}{% endif %}{# ★ 2026-09-27 (review 71 M17, the user: "yes" - the player's own devices shape the player's line): no guessed pronoun for the player #}
 **SIGHT IS BLOCKED — {{ decnpc(npc.UUID).name }} IS IN THE DARK.** {{ _pp | capitalize }} eyes are covered by {{ _vd_blind }}, and it is complete: the room, who is present, what is held in front of {{ _po }}, whether anyone is still there at all - every one of those is now something {{ _p }} has to work out by ear or be told.
 
 Everything {{ _p }} knows about the room now arrives through hearing, touch, smell and memory. {{ _p | capitalize }} places people by voice or by step, finds objects by feel or by where they last were, and learns what is happening by being told. Every person {{ _p }} names, {{ _p }} named from a sound.
