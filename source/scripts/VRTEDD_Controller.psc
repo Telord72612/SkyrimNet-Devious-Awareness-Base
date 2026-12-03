@@ -60,6 +60,7 @@ Function Setup()
     ; and DD's own Horny event (zadLibs.SendDDFunctionEvent - a ModEvent.Create with pushed args).
     RegisterForModEvent("VRTE_DDZaZ_Struggle",      "OnDDZStruggle")
     RegisterForModEvent("DDI_FunctionCalled",       "OnDDIFunctionCalled")
+    RegisterForModEvent("DDI_DeviceEscapeAttempt",  "OnDDIEscapeAttempt")
     ; ⚠ UNREGISTERED EXPLICITLY, so a save made on 1.2.1 or earlier carries no stale
     ; callback to a function this script no longer has.
     UnregisterForModEvent("VRTE_DDZaZ_PlugInserted")
@@ -628,6 +629,39 @@ Function OnDDIFunctionCalled(String fn, Form who)
     SkyrimNetApi.RegisterPersistentEvent(who2 + "'s hands have strayed to the " + noun \
         + " locked over " + Poss(a) + " hips. The arousal it keeps building under it is hard to ignore, and there is no reaching past it.", a, None)
     Debug.Trace("[VRTEDD] horny event on " + who2 + " (" + noun + ") - persistent event")
+EndFunction
+
+; ── the player's escape attempt (1.2.1) ──────────────────────────────────────
+; DD's zadEquipScript.Escape sends DDI_DeviceEscapeAttempt (device, keyword, success) for the player only;
+; the method (struggle, pick, cut) is not in the payload. On success DD has already removed the device.
+; Delivery per outcome is a SkyrimNet setting: Off / Event / Direct Narration.
+Function OnDDIEscapeAttempt(Form akDevice, Form akKeyword, Bool abSuccess)
+    String path = "escape_failed"
+    String fallback = "Event"
+    if abSuccess
+        path = "escape_success"
+        fallback = "Direct Narration"
+    EndIf
+    String mode = SkyrimNetApi.GetConfigString("Plugin_DDSN_Database", path, fallback)
+    if mode != "Event" && mode != "Direct Narration"
+        return
+    EndIf
+    Actor player = PC()
+    String device = "restraints"
+    if akDevice && akDevice.GetName() != ""
+        device = akDevice.GetName()
+    EndIf
+    String who = player.GetDisplayName()
+    String line = who + " tried to get free of the " + device + " and failed. It is still locked on."
+    if abSuccess
+        line = who + " worked free of the " + device + "."
+    EndIf
+    if mode == "Event"
+        SkyrimNetApi.RegisterPersistentEvent(line, player, None)
+    Else
+        SkyrimNetApi.DirectNarration(line, player, None)
+    EndIf
+    Debug.Trace("[VRTEDD] escape attempt (" + mode + "): " + line)
 EndFunction
 
 ; ── devices going on and coming off, plugs, and their onlookers ──────────────

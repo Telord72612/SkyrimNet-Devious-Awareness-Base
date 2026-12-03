@@ -1,0 +1,23 @@
+plugin:
+  name: "DDSN_Database"
+  version: "1.2.1"
+  description: "Devious Awareness Base narration."
+
+schema:
+  fields:
+    - name: "Failed escape"
+      path: "escape_failed"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "The player fails to escape a Devious Devices restraint. Event records context; Direct Narration requests a reply."
+      category: "Escape attempts"
+      supportsOverride: false
+    - name: "Successful escape"
+      path: "escape_success"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "The player escapes a Devious Devices restraint. Event records context; Direct Narration requests a reply."
+      category: "Escape attempts"
+      supportsOverride: false
