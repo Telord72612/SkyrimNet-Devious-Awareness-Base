@@ -524,10 +524,14 @@ Function OnDDZStruggle(String eventName, String strArg, Float numArg, Form sende
         if names == "-"
             names = vpp + " devices"
         EndIf
-        SkyrimNetApi.RegisterShortLivedEvent("ddz_struggle_" + a.GetFormID(), "ddz_struggle", \
-            who + " is straining against " + names + ", twisting and pulling at them to get free.", \
-            "", 120000, a, None)
-        Debug.Trace("[VRTEDD] struggle start on " + who + " against " + names)
+        String startLine = who + " is straining against " + names + ", twisting and pulling at them to get free."
+        String startMode = Delivery("struggle_start", "Event")
+        if startMode == "Event"
+            SkyrimNetApi.RegisterShortLivedEvent("ddz_struggle_" + a.GetFormID(), "ddz_struggle", startLine, "", 120000, a, None)
+        ElseIf startMode == "Direct Narration"
+            SkyrimNetApi.DirectNarration(startLine, a, None)
+        EndIf
+        Debug.Trace("[VRTEDD] struggle start on " + who + " against " + names + " (" + startMode + ")")
     ElseIf f[0] == "end" && f.Length >= 4
         String forced    = f[1]
         String unlocked  = "-"
@@ -582,7 +586,7 @@ Function OnDDZStruggle(String eventName, String strArg, Float numArg, Form sende
         ; SkyrimNetApi has no removal call, but re-registering the SAME event id replaces the old one
         ; (the aftermath key above relies on exactly that), so it is overwritten with the result for 1 s.
         SkyrimNetApi.RegisterShortLivedEvent("ddz_struggle_" + a.GetFormID(), "ddz_struggle", line, "", 1000, a, None)
-        SkyrimNetApi.DirectNarration(line, a, None)
+        Deliver("struggle_result", "Direct Narration", line, a)
         Debug.Trace("[VRTEDD] struggle end on " + who + ": " + line)
     EndIf
 EndFunction
@@ -626,9 +630,9 @@ Function OnDDIFunctionCalled(String fn, Form who)
     EndIf
     StorageUtil.SetFloatValue(a, "vrtedd_hornyAt", now)
     String who2 = a.GetDisplayName()
-    SkyrimNetApi.RegisterPersistentEvent(who2 + "'s hands have strayed to the " + noun \
-        + " locked over " + Poss(a) + " hips. The arousal it keeps building under it is hard to ignore, and there is no reaching past it.", a, None)
-    Debug.Trace("[VRTEDD] horny event on " + who2 + " (" + noun + ") - persistent event")
+    Deliver("horny", "Event", who2 + "'s hands have strayed to the " + noun \
+        + " locked over " + Poss(a) + " hips. The arousal it keeps building under it is hard to ignore, and there is no reaching past it.", a)
+    Debug.Trace("[VRTEDD] horny event on " + who2 + " (" + noun + ")")
 EndFunction
 
 ; ── the player's escape attempt (1.2.1) ──────────────────────────────────────
@@ -636,16 +640,6 @@ EndFunction
 ; the method (struggle, pick, cut) is not in the payload. On success DD has already removed the device.
 ; Delivery per outcome is a SkyrimNet setting: Off / Event / Direct Narration.
 Function OnDDIEscapeAttempt(Form akDevice, Form akKeyword, Bool abSuccess)
-    String path = "escape_failed"
-    String fallback = "Event"
-    if abSuccess
-        path = "escape_success"
-        fallback = "Direct Narration"
-    EndIf
-    String mode = SkyrimNetApi.GetConfigString("Plugin_DDSN_Database", path, fallback)
-    if mode != "Event" && mode != "Direct Narration"
-        return
-    EndIf
     Actor player = PC()
     String device = "restraints"
     if akDevice && akDevice.GetName() != ""
@@ -656,12 +650,28 @@ Function OnDDIEscapeAttempt(Form akDevice, Form akKeyword, Bool abSuccess)
     if abSuccess
         line = who + " worked free of the " + device + "."
     EndIf
-    if mode == "Event"
-        SkyrimNetApi.RegisterPersistentEvent(line, player, None)
+    if abSuccess
+        Deliver("escape_success", "Direct Narration", line, player)
     Else
-        SkyrimNetApi.DirectNarration(line, player, None)
+        Deliver("escape_failed", "Event", line, player)
     EndIf
-    Debug.Trace("[VRTEDD] escape attempt (" + mode + "): " + line)
+    Debug.Trace("[VRTEDD] escape attempt: " + line)
+EndFunction
+
+; ── delivery settings (1.2.1) ────────────────────────────────────────────────
+; Each narration reads its mode from the SkyrimNet settings page: Off / Event / Direct Narration.
+String Function Delivery(String path, String fallback)
+    return SkyrimNetApi.GetConfigString("Plugin_DDSN_Database", path, fallback)
+EndFunction
+
+; Event = persistent event, Direct Narration = a spoken reaction, anything else = nothing.
+Function Deliver(String path, String fallback, String line, Actor a)
+    String mode = Delivery(path, fallback)
+    if mode == "Event"
+        SkyrimNetApi.RegisterPersistentEvent(line, a, None)
+    ElseIf mode == "Direct Narration"
+        SkyrimNetApi.DirectNarration(line, a, None)
+    EndIf
 EndFunction
 
 ; ── devices going on and coming off, plugs, and their onlookers ──────────────
@@ -845,14 +855,23 @@ Function OnDDZDeviceEffect(String eventName, String strArg, Float numArg, Form s
     ;   aloud. If SHE is the one talking, her own line is cut first (PurgeDialogue, the same call VRTouchEvents'
     ;   choke release makes) - a woman mid-sentence does not finish it through a climax. Someone ELSE talking is
     ;   left alone. Vibration and cast lines stay context; bystanders stay silent context (the witness loop below).
+    ; 1.2.1: each effect has its own delivery setting. Off silences her line and the witnesses' lines;
+    ; the after-state above is awareness and stays.
+    String fallback = "Event"
     if what == "climax" || what == "trip" || what == "shock"
+        fallback = "Direct Narration"
+    EndIf
+    String mode = Delivery(what, fallback)
+    if mode == "Direct Narration"
         if VRTE_DDZaZ_Native.IsTalking(a)
             Int cut = SkyrimNetApi.PurgeDialogue(False)
             VRTE_DDZaZ_Native.LogLine("[SPEECH] " + who + " was talking when the " + what + " hit - her line was cut (purge " + cut + ")")
         EndIf
         SkyrimNetApi.DirectNarration(selfNarr, a, PC())
-    Else
+    ElseIf mode == "Event"
         SkyrimNetApi.RegisterPersistentEvent(selfNarr, a, None)
+    Else
+        return
     EndIf
     if visible && seenNarr != ""
         Int found = 0
