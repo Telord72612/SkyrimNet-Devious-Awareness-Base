@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(VRTE_DDZaZ LANGUAGES CXX VERSION 1.2.0)
+project(VRTE_DDZaZ LANGUAGES CXX VERSION 1.2.1)
 
 # ---------------------------------------------------------------------------
 # VRTE DD/ZaZ AddOn — the AddOn's OWN SKSE plugin.

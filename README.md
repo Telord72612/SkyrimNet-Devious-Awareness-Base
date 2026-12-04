@@ -31,6 +31,16 @@ SkyrimNet, which knows her personality and history — and this mod does not.
 She also answers her own body: a climax, a shock or a blindfolded stumble is a spoken reaction, and a gag
 or hood going on **whoever is currently speaking** cuts her off mid-word.
 
+## New in 1.2.1
+
+- **Narration settings.** Every narration can be set to **Off**, **Event** or **Direct Narration** on SkyrimNet's own
+  settings page (plugin *DDSN_Database*): struggle start and result, hands on the belt, vibration, shock, climax, blind
+  trip, spellcasting, healing. Off on a device effect also silences what bystanders are told. Defaults = 1.2.0.
+- **Your own escape attempts** from Devious Devices restraints are narrated: a failed attempt as an event, a success
+  spoken aloud (both adjustable).
+- **Needs SkyrimNet 0.29 or later** (the settings page).
+- Contributed by **bondfan** — thank you.
+
 ## New in 1.2.0
 
 - **No more stutter on SE / AE.** An NPC's state is rebuilt only when something about her changes — a device,
@@ -66,7 +76,7 @@ behaviour without reading the code. Not a mod — nothing goes into your load or
 
 ## Requirements
 
-**Required:** SKSE · Address Library · SkyrimNet · Devious Devices (Assets + Integration + Expansion) ·
+**Required:** SKSE · Address Library · SkyrimNet 0.29+ · Devious Devices (Assets + Integration + Expansion) ·
 Devious Devices NG · PapyrusUtil.
 
 DD is required even if your gear comes from elsewhere — this mod calls DD's own code for vibration, shock,
@@ -79,9 +89,8 @@ Accessible · Laura's Bondage Shop. **Not required:** any VR mod — this half i
 
 ## Install
 
-Download from [Releases](../../releases) and install with a mod manager. Pick the package matching your
-SkyrimNet: `…Beta24.zip` for 0.24.x (loose `prompts/`), `…Beta25.zip` for 0.25+ (external content layer).
-Same mod either way; only where the prompts go differs.
+Download from [Releases](../../releases) and install with a mod manager. From 1.2.1 there is one package, for
+SkyrimNet 0.29 or later. (Older SkyrimNet: use 1.2.0 — its `…Beta25.zip` for 0.25-0.28, `…Beta24.zip` for 0.24.x.)
 
 1. **Tick `DD SN Database.esp`.** The step people miss — a new mod folder often lands unchecked, and
    without the plugin you lose device names and climax detection.

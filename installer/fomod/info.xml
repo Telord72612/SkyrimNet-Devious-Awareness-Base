@@ -5,6 +5,8 @@
     <Version>1.2.1</Version>
     <Description>Tells the SkyrimNet AI what restraint gear an NPC is actually wearing, what it is doing to her, and what anyone else can see of it. Devious Devices, ZaZ Animation Pack and Diary of Mine are recognised out of the box.
 
+NEW IN 1.2.1. Every narration can be set to Off, Event or Direct Narration on SkyrimNet's settings page (struggles, hands on the belt, vibration, shock, climax, blind trip, spellcasting, healing), and the player's own escape attempts from Devious Devices restraints are narrated - a failure as an event, a success spoken aloud. The defaults keep 1.2.0's behaviour. Contributed by bondfan. Needs SkyrimNet 0.29 or later.
+
 NEW IN 1.2.0. The stutter on SE and AE is gone: an NPC's state is rebuilt only when something about her changes, at most two NPCs per frame, instead of every NPC every few seconds. Healing spells and potions now ease what a restraint left behind. Harsh restraints leave visible skin marks on the neck, wrists, ankles and upper arms - stronger the longer the gear was worn, lasting half a game day for each pain state the wear reached, shorter with healing (needs RaceMenu). Ordinary hoods no longer count as gags. An NPC who is out cold is recognised, and spare devices she carries are known. AE 1.7.99 is supported.
 
 WHAT IT ADDS. Put a gag on an NPC and talk to her: without this she answers in fluent sentences, because nothing in Skyrim ever told the AI her mouth was strapped shut. This tells it - gagged, blindfolded, deafened, bound - and tells it again when the thing comes off, which matters as much, because the AI has several constrained replies sitting in its memory and goes on copying them otherwise.
@@ -29,7 +31,7 @@ UPGRADING: choose REPLACE, not merge, so no old file is left beside a new one.
 
 NO MESHES. Ten bruise textures for the skin marks, in their own folder (Textures\Actors\Character\Overlays\DDAB) - nothing overrides another mod's assets. The neck and upper-arm art is from Battle Wounds by AltNameByeee (LoversLab), included with the author's permission - thank you. One ESL-flagged ESP is included and it is required: tick DD SN Database.esp (the file keeps its old name so existing saves and patches are unaffected).
 
-REQUIREMENTS: SKSE, Address Library for SKSE Plugins (VR: VR Address Library), SkyrimNet, Devious Devices (Assets, Integration, Expansion) and PapyrusUtil. DD is required even if your gear comes from elsewhere - the mod uses DD's own vibration, shock and stumble code. Optional: RaceMenu, for the skin marks (without it everything else works and no mark is painted). DD SN AddOn is a separate mod with its own installer.</Description>
+REQUIREMENTS: SKSE, Address Library for SKSE Plugins (VR: VR Address Library), SkyrimNet 0.29 or later, Devious Devices (Assets, Integration, Expansion) and PapyrusUtil. DD is required even if your gear comes from elsewhere - the mod uses DD's own vibration, shock and stumble code. Optional: RaceMenu, for the skin marks (without it everything else works and no mark is painted). DD SN AddOn is a separate mod with its own installer.</Description>
     <Website></Website>
     <Groups>
         <element>SKSE Plugins</element>

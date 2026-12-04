@@ -751,7 +751,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     // (the SKSE 2.3.0 AddressLibraryV5 flag) and VR. 4.14.0 took AE 1.7.x for SE and stopped at "failed to open address library file".
     // build 1.3.1 (2026-11-01, the V1.2.0 release, the user: "V1.2.0 is good" / "Telord is better"): 1.3.0 with the public version
     // 1.2.0 and the SKSE author "Telord" - no other change.
-    logger::info("SkyrimNet Devious Awareness Base v{} loaded. (build 1.3.1)", version);
+    logger::info("SkyrimNet Devious Awareness Base v{} loaded. (build 1.3.2)", version);
     logger::info(" Running on Skyrim v{}", REL::Module::get().version().string());
     logger::info("Standalone plugin — does not modify VRTouchEvents or PPB.");
     logger::info("==================================================");
