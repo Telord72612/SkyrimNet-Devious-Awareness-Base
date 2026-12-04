@@ -1,0 +1,95 @@
+plugin:
+  name: "DDSN_Database"
+  version: "1.2.1"
+  description: "Devious Awareness Base narration."
+
+schema:
+  fields:
+    - name: "Failed escape"
+      path: "escape_failed"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "The player fails to escape a Devious Devices restraint. Event records context; Direct Narration requests a reply."
+      category: "Escape attempts"
+      supportsOverride: false
+    - name: "Successful escape"
+      path: "escape_success"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "The player escapes a Devious Devices restraint. Event records context; Direct Narration requests a reply."
+      category: "Escape attempts"
+      supportsOverride: false
+    - name: "Struggle start"
+      path: "struggle_start"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "An NPC starts struggling against her devices (Better NPC Support). Event is a two-minute event that ends with the struggle."
+      category: "NPC struggle"
+      supportsOverride: false
+    - name: "Struggle result"
+      path: "struggle_result"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "What an NPC's struggle freed and what stayed on."
+      category: "NPC struggle"
+      supportsOverride: false
+    - name: "Hands on the belt"
+      path: "horny"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "DD's arousal animation: a belted or harnessed NPC's hands stray to the device."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Vibration"
+      path: "vibration"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "A worn device starts or stops vibrating. Off also silences the witness lines."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Shock"
+      path: "shock"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "A worn device discharges. Off also silences the witness lines."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Climax"
+      path: "climax"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "The devices bring an NPC to climax. Off also silences the witness lines."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Blind trip"
+      path: "trip"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Direct Narration"
+      description: "A blindfolded NPC trips and falls. Off also silences the witness lines."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Spellcasting"
+      path: "cast"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "Worn devices react to magic an NPC casts. Off also silences the witness lines."
+      category: "Device effects"
+      supportsOverride: false
+    - name: "Healing"
+      path: "heal"
+      type: "select"
+      options: ["Off", "Event", "Direct Narration"]
+      defaultValue: "Event"
+      description: "A healing spell or potion eases what a restraint left behind."
+      category: "Device effects"
+      supportsOverride: false

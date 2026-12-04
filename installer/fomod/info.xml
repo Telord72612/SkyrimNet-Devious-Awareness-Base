@@ -2,7 +2,7 @@
 <fomod>
     <Name>SkyrimNet Devious Awareness Base</Name>
     <Author>Telord</Author>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <Description>Tells the SkyrimNet AI what restraint gear an NPC is actually wearing, what it is doing to her, and what anyone else can see of it. Devious Devices, ZaZ Animation Pack and Diary of Mine are recognised out of the box.
 
 NEW IN 1.2.0. The stutter on SE and AE is gone: an NPC's state is rebuilt only when something about her changes, at most two NPCs per frame, instead of every NPC every few seconds. Healing spells and potions now ease what a restraint left behind. Harsh restraints leave visible skin marks on the neck, wrists, ankles and upper arms - stronger the longer the gear was worn, lasting half a game day for each pain state the wear reached, shorter with healing (needs RaceMenu). Ordinary hoods no longer count as gags. An NPC who is out cold is recognised, and spare devices she carries are known. AE 1.7.99 is supported.
