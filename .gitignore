@@ -21,3 +21,6 @@ out/
 .vscode/
 CMakeUserPresets.json
 vcpkg_installed/
+
+# agent notes and plans
+.agents/
