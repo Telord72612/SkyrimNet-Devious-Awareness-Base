@@ -31,6 +31,11 @@ SkyrimNet, which knows her personality and history — and this mod does not.
 She also answers her own body: a climax, a shock or a blindfolded stumble is a spoken reaction, and a gag
 or hood going on **whoever is currently speaking** cuts her off mid-word.
 
+## Fixed in 1.2.2
+
+- **A crash on Skyrim AE** when an NPC wearing plugs or piercings cast a spell, or climaxed, near other NPCs
+  (often in the College of Winterhold). SE and VR were not affected.
+
 ## New in 1.2.1
 
 - **Narration settings.** Every narration can be set to **Off**, **Event** or **Direct Narration** on SkyrimNet's own

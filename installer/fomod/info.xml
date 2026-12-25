@@ -2,8 +2,10 @@
 <fomod>
     <Name>SkyrimNet Devious Awareness Base</Name>
     <Author>Telord</Author>
-    <Version>1.2.1</Version>
+    <Version>1.2.2</Version>
     <Description>Tells the SkyrimNet AI what restraint gear an NPC is actually wearing, what it is doing to her, and what anyone else can see of it. Devious Devices, ZaZ Animation Pack and Diary of Mine are recognised out of the box.
+
+FIXED IN 1.2.2. A crash on Skyrim AE when an NPC wearing plugs or piercings cast a spell, or climaxed, near other NPCs (often seen in the College of Winterhold). SE and VR were not affected.
 
 NEW IN 1.2.1. Every narration can be set to Off, Event or Direct Narration on SkyrimNet's settings page (struggles, hands on the belt, vibration, shock, climax, blind trip, spellcasting, healing), and the player's own escape attempts from Devious Devices restraints are narrated - a failure as an event, a success spoken aloud. The defaults keep 1.2.0's behaviour. Contributed by bondfan. Needs SkyrimNet 0.29 or later.
 

@@ -3429,7 +3429,11 @@ bool StrangerWatching(RE::Actor* a)
             if (o->IsCommandedActor())             continue;   // summons, thralls
             if (o->IsDead() || o->IsDisabled())    continue;
             if (o->IsGhost() || !o->IsAIEnabled()) continue;
-            if (o->IsInBleedout())                 continue;
+            // ⛔ 1.2.2 (2026-12-25, an AE user's CTD in the College of Winterhold hall): NOT o->IsInBleedout() - MinLL 4.39.5
+            // declares it RELOCATION_ID(48461, 0), i.e. NO AE ADDRESS, so on AE the call jumped to address 0 (every pierced
+            // or plugged NPC's spell cast near other NPCs, and NPC climaxes). The actor's own life state is the same answer
+            // with no address lookup (KNOWLEDGEBASE "MinLL ... functions with NO AE address").
+            if (const auto* st = o->AsActorState(); st && st->IsBleedingOut()) continue;
             if (IsMannequin(o))                    continue;   // never an audience
 
             RE::NiPoint3 w = o->GetPosition() - origin;
